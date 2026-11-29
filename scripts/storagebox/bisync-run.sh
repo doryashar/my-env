@@ -143,6 +143,17 @@ for sub in "${pair_list[@]}"; do
             echo "$(date -Is) pair[$sub] skipped (system directory)" >> "$LOG"
             continue
             ;;
+        hermes)
+            # TEMP fence 2026-11-29: this pair was never registered (missing from
+            # storagebox-pairs.txt) so every pass auto-injected --resync, which
+            # re-uploaded stale HDD backups onto the box (undoing retention
+            # deletes) and then aborted on 4 stale .partial junk files
+            # ("corrupted on transfer"). Fixed by cleaning junk, archiving stale
+            # tars and re-baselining manually. REMOVE this branch once the pair
+            # shows up healthy in the registry.
+            echo "$(date -Is) pair[$sub] skipped (fenced: stale re-baseline pending)" >> "$LOG"
+            continue
+            ;;
     esac
     pair "$sub" "$@" || { FAIL=1; FAILED_PAIRS+=("$sub"); }
 done

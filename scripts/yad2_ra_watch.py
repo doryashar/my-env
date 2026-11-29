@@ -24,7 +24,16 @@ def load_state():
     try:
         with open(STATE_FILE) as f:
             return json.load(f)
-    except Exception:
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        # corrupt state: preserve the evidence instead of silently overwriting history
+        try:
+            os.replace(STATE_FILE, STATE_FILE + f".corrupt-{int(time.time())}")
+            print(f"state file corrupt ({type(e).__name__}) — moved aside, starting fresh",
+                  file=sys.stderr)
+        except OSError:
+            print(f"state file corrupt ({type(e).__name__}) and backup failed", file=sys.stderr)
         return {}
 
 
@@ -199,8 +208,8 @@ async def fetch_snapshots(lids):
 
 def main():
     st = load_state()
-    seen = st.get("seen", {})
-    archive = st.get("archive", {})
+    seen = st.setdefault("seen", {})
+    archive = st.setdefault("archive", {})
     fails = st.get("consec_fails", 0)
     first_run = not seen
     try:
@@ -241,6 +250,7 @@ def main():
     reports = []
     archive_hits = []
     reported_lids = []
+    run_new_fps = {}  # fp -> lid of listings already reported חדש THIS run (in-run dedupe)
     for lid, cur_d in cur.items():
         is_house = any(t in cur_d["ptype"] for t in KEEP_TYPES)
         if not is_house:
@@ -252,6 +262,9 @@ def main():
             if not first_run and (cur_d["price"] is None or cur_d["price"] <= cap):
                 icon = "🏠" if "בית" in cur_d["ptype"] or "קוטג" in cur_d["ptype"] else "🌱"
                 fp = fingerprint(cur_d["section"], cur_d["street"], cur_d["rnum"], cur_d["sqm"])
+                if fp and fp in run_new_fps:
+                    # duplicate of a listing already reported חדש earlier in this same scrape
+                    continue
                 old = None
                 if fp:
                     # prefer a LIVE twin (cross-ID dupe) over a stale archive entry
@@ -282,6 +295,8 @@ def main():
                                                     f"₪{old['price']:,} → **₪{cur_d['price']:,}** ({sign}{delta:,} / {sign}{pct}%){ago}\n"
                                                     f"ישן: {old.get('lid')} · חדש: {lid}\n{cur_d['url']}"})
                             reported_lids.append(lid)
+                            if fp:
+                                run_new_fps[fp] = lid  # register: twin duplicates this run must not re-report
                         archive_hits.append(fp)
                 else:
                     price_s = f"**₪{cur_d['price']:,}**" if cur_d["price"] else "מחיר לא צוין"
@@ -289,6 +304,8 @@ def main():
                                     "text": f"{icon} 🟢 חדש · {addr}\n{cur_d['ptype']} · {cur_d['rooms']}\n"
                                             f"{price_s}\n{cur_d['url']}"})
                     reported_lids.append(lid)
+                    if fp:
+                        run_new_fps[fp] = lid
         elif cur_d["price"] is not None and prev.get("price") is not None and cur_d["price"] < prev["price"]:
             drop = prev["price"] - cur_d["price"]
             pct = drop * 100 // prev["price"]
@@ -333,31 +350,54 @@ def main():
             print(f"snapshot fetch failed: {type(e).__name__}", file=sys.stderr)
             snaps = {}
         for r in reports:
-            s = snaps.get(r["lid"])
-            if not s:
-                continue
-            extra = ""
-            c = s.get("contact") or {}
-            who = c.get("name") or ""
-            agency = c.get("agencyName") or ""
-            label = " · ".join(dict.fromkeys(x for x in (who, agency) if x))
-            if label:
-                extra += f"📞 {label}"
+            s = snaps.get(r["lid"]) or {}
+            try:
+                extra = ""
+                c = s.get("contact") or {}
+                who = c.get("name") or ""
+                agency = c.get("agencyName") or ""
+                label = " · ".join(dict.fromkeys(x for x in (who, agency) if x))
+                if label:
+                    extra += f"📞 {label}"
                 if c.get("licenseNumber"):
                     extra += f" (רישיון {c['licenseNumber']})"
-            d = s.get("dates") or {}
-            created = (d.get("createdAt") or "")[:10]
-            rebounced = (d.get("rebouncedAt") or "")[:10]
-            if created and rebounced and rebounced > created:
-                extra += f"\n🗓️ פורסם {created} · פורסם מחדש {rebounced}"
-            elif created:
-                extra += f"\n🗓️ פורסם {created}"
-            imgs = s.get("images") or []
-            if imgs:
-                extra += f"\n🖼️ {len(imgs)} תמונות: {imgs[0]}"
-            if extra:
-                r["text"] += "\n" + extra
-        print("רמת אביב — בתים ודירות גן 🔎\n\n" + "\n\n".join(r["text"] for r in reports))
+                d = s.get("dates") or {}
+                created = str(d.get("createdAt") or "")[:10]
+                rebounced = str(d.get("rebouncedAt") or "")[:10]
+                if created and rebounced and rebounced > created:
+                    extra += f"\n🗓️ פורסם {created} · פורסם מחדש {rebounced}"
+                elif created:
+                    extra += f"\n🗓️ פורסם {created}"
+                imgs = s.get("images") or []
+                if imgs:
+                    extra += f"\n🖼️ {len(imgs)} תמונות: {imgs[0]}"
+                if extra:
+                    r["text"] += "\n" + extra
+            except Exception as e:
+                # a malformed snapshot field must never kill the report batch
+                print(f"enrichment failed for {r['lid']}: {type(e).__name__}", file=sys.stderr)
+        # Telegram hard cap: 4096 chars per message — chunk the report
+        HEADER = "רמת אביב — בתים ודירות גן 🔎"
+        chunks, buf = [], ""
+        for r in reports:
+            # hard-split an oversized block so no single message can exceed the cap
+            block = r["text"]
+            while len(block) > 3800:
+                cut = block.rfind("\n", 0, 3800)
+                if cut < 500:
+                    cut = 3800
+                chunks.append(block[:cut])
+                block = block[cut:].lstrip("\n")
+            if buf and len(buf) + len(block) + 2 > 3800:
+                chunks.append(buf)
+                buf = block
+            else:
+                buf = (buf + "\n\n" + block) if buf else block
+        if buf:
+            chunks.append(buf)
+        for i, ch in enumerate(chunks):
+            title = HEADER if i == 0 else f"{HEADER} (המשך {i+1}/{len(chunks)})"
+            print(title + "\n\n" + ch)
 
 
 if __name__ == "__main__":

@@ -27,11 +27,13 @@ def load_state():
     except FileNotFoundError:
         return {}
     except Exception as e:
-        # corrupt state: preserve the evidence instead of silently overwriting history
+        # corrupt state: preserve the evidence + ALERT DOR (stdout reaches his Telegram)
         try:
             os.replace(STATE_FILE, STATE_FILE + f".corrupt-{int(time.time())}")
             print(f"state file corrupt ({type(e).__name__}) — moved aside, starting fresh",
                   file=sys.stderr)
+            print("⚠️ צפיית רמת אביב: קובץ ה-state נמצא פגום והועבר לגיבוי — הצפייה מתחילה מחדש "
+                  "(מודעות קיימות עלולות לדווח פעם אחת כחדשות)")
         except OSError:
             print(f"state file corrupt ({type(e).__name__}) and backup failed", file=sys.stderr)
         return {}
@@ -48,7 +50,8 @@ def save_state(st):
 def norm_street(s):
     if not s:
         return ""
-    s = re.sub(r"רמת אביב|תל אביב יפו|תל אביב", "", s)
+    # strip the neighborhood prefix AND its qualifiers ('רמת אביב ג\'', 'רמת אביב החדשה')
+    s = re.sub(r"רמת אביב(?:\s+\S+)?|תל אביב יפו|תל אביב", "", s)
     return re.sub(r"[\s,.\-]+", "", s)
 
 
@@ -269,8 +272,9 @@ def main():
                 if fp:
                     # prefer a LIVE twin (cross-ID dupe) over a stale archive entry
                     for olid, o in seen.items():
-                        if olid != lid and fingerprint(o.get("section"), o.get("street"),
-                                                       o.get("rnum"), o.get("sqm")) == fp:
+                        if (olid != lid and o.get("price") is not None
+                                and fingerprint(o.get("section"), o.get("street"),
+                                                o.get("rnum"), o.get("sqm")) == fp):
                             old = {"price": o.get("price"), "lid": olid, "last_seen": None}
                             break
                 if not old and fp:

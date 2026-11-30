@@ -18,7 +18,7 @@ WINDOW_MIN = 16            # logs window per tick (>= cadence 15)
 MAX_LINES_PER_SRC = 200    # blowup guard
 MISSED_CRON_MIN = 30       # next_run_at overdue by this = alert
 
-CRIT_RE = re.compile(r"Traceback|FATAL|panic|OOM|out of memory|Killed|level=fatal|exited prematurely", re.I)
+CRIT_RE = re.compile(r"Traceback|FATAL|panic|OOM|out of memory|OutOfMemory|MemoryError|Killed|level=fatal|exited prematurely", re.I)
 MINOR_RE = re.compile(r"level=error|ERROR|\berror\b|failed|exception", re.I)
 # noise never worth reporting (verified harmless)
 IGNORE_RE = re.compile(
@@ -26,7 +26,10 @@ IGNORE_RE = re.compile(
     r"|client.*reset by peer.*reading header"     # internet scanner noise on caddy
     r"|TLS handshake error.*no application protocol"  # scanners probing caddy
     r"|http: TLS handshake error", re.I)
-UNIT_IGNORE_RE = re.compile(r"session \d+ opened|pam_unix", re.I)
+UNIT_IGNORE_RE = re.compile(
+    r"session \d+ opened|pam_unix"
+    r"|Invalid user|Connection closed|Did not receive identification|Unable to negotiate"
+    r"|Disconnected from|Received disconnect", re.I)
 
 JOURNAL_UNITS = ["newsfeeder.service", "docker.service", "ssh.service"]
 
@@ -52,6 +55,7 @@ def save_state(st):
 def normalize(line):
     s = re.sub(r"\d{4}-\d{2}-\d{2}[T ][\d:.]+(Z|[+-]\d{2}:?\d{2})?", "", line)
     s = re.sub(r"\d+\.\d+\.\d+\.\d+(:\d+)?", "IP", s)
+    s = re.sub(r"\b[0-9a-f]{8,}\b", "HEX", s)          # hex ids / uuids -> dedupable
     s = re.sub(r"\d+", "N", s)
     return s.strip()[:160]
 
@@ -73,16 +77,18 @@ def run(cmd, timeout=60):
 class Sentinel:
     def __init__(self):
         self.st = load_state()
-        self.first_run = not self.st.get("sigs")
+        self.first_run = not self.st.get("initialized")   # explicit flag, NOT sigs-emptiness
         self.sigs = self.st.setdefault("sigs", {})
         self.restarts = self.st.setdefault("restarts", {})
         self.st.setdefault("consec_fails", 0)
         self.fails = 0          # sources that failed this tick
-        self.sources = 0
+        self.total = 0          # all source checks this tick
         self.crit_out = []      # lines to print now
+        self.src_crit_budget = {}  # per-source crit cap against dedup-bypass spam
         self.digest_accum = self.st.setdefault("digest", {})  # minor sigs pending digest
 
-    # --- dedup decision: return alert text or None ---
+    # --- dedup decision. CRIT: cooldown + escalation -> immediate print.
+    #     MINOR: never printed, always accumulated for the digest.
     def record(self, source, severity, line):
         sig = hashlib.sha1((source + normalize(line)).encode()).hexdigest()[:16]
         e = self.sigs.get(sig) or {"count": 0, "first": now(), "last_alert": 0, "sev": severity}
@@ -90,37 +96,50 @@ class Sentinel:
         e["count"] += 1
         e["last"] = now()
         e["sev"] = severity
+
+        if severity == "minor":
+            if self.first_run:
+                e["last_alert"] = now()          # seed quietly
+                e["alerted_at_count"] = e["count"]
+            else:
+                acc = self.digest_accum.get(sig)
+                self.digest_accum[sig] = {"source": source, "line": line.strip()[:200],
+                                          "count": (acc["count"] if acc else 0) + 1,
+                                          "first": acc["first"] if acc else e["first"]}
+            self.sigs[sig] = e
+            return
+
+        # --- crit path ---
         out = None
         if not self.first_run:
+            budget = self.src_crit_budget.get(source, 0)
+            if budget >= 3:
+                self.sigs[sig] = e               # count it, but no more alerts this tick
+                return
             cooled = now() - e["last_alert"] > COOLDOWN_H * 3600
             doubled = e["count"] >= max(2, prev_alert_count * 2)
             if cooled or (doubled and now() - e["last_alert"] > 3600):
-                mark = "🔴" if severity == "crit" else "🟡"
+                mark = "🔴"
                 rep = f"{mark} **{source}** ×{e['count']}"
-                if e["last_alert"]:
+                if e["last_alert"] and doubled:
                     rep += " (escalating — count doubled)"
                 rep += f"\n`{line.strip()[:220]}`"
                 out = rep
+                self.src_crit_budget[source] = budget + 1
         if out:
             e["last_alert"] = now()
             e["alerted_at_count"] = e["count"]
-            if severity == "crit":
-                self.crit_out.append(out)
-        else:
-            if self.first_run:
-                # seed quietly: backlog stays silent for one cooldown period
-                e["last_alert"] = now()
-                e["alerted_at_count"] = e["count"]
-            # pending for digest if never alerted and it's minor
-            elif severity == "minor" and not e["last_alert"]:
-                self.digest_accum[sig] = {"source": source, "line": line.strip()[:200],
-                                          "count": e["count"], "first": e["first"]}
+            self.crit_out.append(out)
+        elif self.first_run:
+            e["last_alert"] = now()              # seed quietly
+            e["alerted_at_count"] = e["count"]
         self.sigs[sig] = e
 
     def tick_ok(self):
-        self.sources += 1
+        self.total += 1
 
     def tick_fail(self):
+        self.total += 1
         self.fails += 1
 
     # ---------- sources ----------
@@ -146,10 +165,15 @@ class Sentinel:
                                     f"container {name} restarted {cnt - prev} time(s) (total {cnt})")
             self.restarts.clear()
             self.restarts.update(cur)
+            if not self.first_run:
+                for name in set(self.st.get("last_running", [])) - set(cur):
+                    self.record("docker", "minor",
+                                f"container {name} is no longer running (exited, no restart policy)")
+            self.st["last_running"] = list(cur)
             for name in names:
                 lg = run(["docker", "logs", "--since", since, "--tail", "2000", name], timeout=90)
-                lines = (lg.stdout + lg.stderr).splitlines()[:MAX_LINES_PER_SRC]
-                for ln in lines:
+                lines = (lg.stdout + lg.stderr).splitlines()
+                for ln in lines[-MAX_LINES_PER_SRC:]:   # NEWEST lines, not oldest
                     sev = classify(ln)
                     if sev:
                         self.record(f"docker:{name}", sev, ln)
@@ -178,12 +202,14 @@ class Sentinel:
                 nxt = j.get("next_run_at")
                 if nxt:
                     try:
-                        from datetime import datetime
-                        nt = datetime.fromisoformat(nxt).timestamp()
-                        if t - nt > MISSED_CRON_MIN * 60:
-                            self.record("cron", "crit", f"job {name}: missed schedule — next_run was {int((t - nt) / 60)} min ago, never ran")
-                    except Exception:
-                        pass
+                        from datetime import datetime, timezone as tz
+                        nt = datetime.fromisoformat(nxt.replace("Z", "+00:00"))
+                        if nt.tzinfo is None:
+                            nt = nt.replace(tzinfo=tz.utc)   # naive strings are UTC
+                        if t - nt.timestamp() > MISSED_CRON_MIN * 60:
+                            self.record("cron", "crit", f"job {name}: missed schedule — next_run was {int((t - nt.timestamp()) / 60)} min ago, never ran")
+                    except ValueError:
+                        self.record("cron", "minor", f"job {name}: unparseable next_run_at {str(nxt)[:40]}")
             self.tick_ok()
         except Exception as e:
             self.tick_fail()
@@ -193,10 +219,11 @@ class Sentinel:
         for unit in JOURNAL_UNITS:
             try:
                 r = run(["journalctl", "-u", unit, "-p", "err", "--since",
-                         f"-{WINDOW_MIN} min", "--no-pager", "-o", "cat"], timeout=60)
+                         f"-{WINDOW_MIN} min", "--no-pager", "-o", "cat",
+                         "-n", str(MAX_LINES_PER_SRC)], timeout=60)
                 if r.returncode != 0:
                     raise RuntimeError(r.stderr.strip()[:120])
-                for ln in r.stdout.splitlines()[:MAX_LINES_PER_SRC]:
+                for ln in r.stdout.splitlines()[-MAX_LINES_PER_SRC:]:
                     if UNIT_IGNORE_RE.search(ln):
                         continue
                     sev = classify(ln) or ("crit" if re.search(r"fatal|panic|OOM|Killed", ln, re.I) else "minor")
@@ -214,7 +241,7 @@ class Sentinel:
         self.check_crons()
         self.check_journal()
         st = self.st
-        if self.fails == self.sources and self.sources > 0:
+        if self.fails == self.total and self.total > 0:
             st["consec_fails"] = st.get("consec_fails", 0) + 1
             if st["consec_fails"] >= 3 and not st.get("broken_alerted"):
                 print("🔴 log-sentinel: all sources failing 3 ticks in a row — the watcher itself is broken")
@@ -224,16 +251,27 @@ class Sentinel:
             st["broken_alerted"] = False
         st["last_check"] = now()
         if self.crit_out:
-            print("log-sentinel 🔎\n\n" + "\n\n".join(self.crit_out[:10]))
+            shown = self.crit_out[:10]
+            msg = "log-sentinel 🔎\n\n" + "\n\n".join(shown)
+            if len(self.crit_out) > 10:
+                msg += f"\n\n(+{len(self.crit_out) - 10} more critical alerts suppressed — full counts in next digest)"
+            print(msg)
+        st["initialized"] = True
         save_state(st)
 
     def run_digest(self):
+        # prune stale sigs weekly-ish (keeps state file from growing forever)
+        cutoff = now() - 14 * 86400
+        self.st["sigs"] = {k: v for k, v in self.sigs.items() if v.get("last", 0) > cutoff}
         acc = self.st.get("digest", {})
         if acc:
             lines = []
             for e in sorted(acc.values(), key=lambda x: -x["count"])[:15]:
                 lines.append(f"🟡 {e['source']} ×{e['count']}\n`{e['line']}`")
-            print("log-sentinel דוח יומי 🔎\n\n" + "\n\n".join(lines))
+            shown = "\n\n".join(lines)
+            if len(acc) > 15:
+                shown += f"\n\n(+{len(acc) - 15} more minor signatures)"
+            print("log-sentinel דוח יומי 🔎\n\n" + shown)
             self.st["digest"] = {}
         self.st["last_digest"] = now()
         save_state(self.st)

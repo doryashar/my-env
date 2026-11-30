@@ -171,7 +171,15 @@ class Sentinel:
                                 f"container {name} is no longer running (exited, no restart policy)")
             self.st["last_running"] = list(cur)
             for name in names:
-                lg = run(["docker", "logs", "--since", since, "--tail", "2000", name], timeout=90)
+                try:
+                    lg = run(["docker", "logs", "--since", since, "--tail", "2000", name],
+                             timeout=25)
+                except subprocess.TimeoutExpired:
+                    # one hung container must not abort the whole sweep
+                    self.record(f"docker:{name}", "crit",
+                                f"docker logs hangs on container {name} (timed out 25s even for --tail) — "
+                                f"container stdio wedged; restart usually fixes")
+                    continue
                 lines = (lg.stdout + lg.stderr).splitlines()
                 for ln in lines[-MAX_LINES_PER_SRC:]:   # NEWEST lines, not oldest
                     sev = classify(ln)

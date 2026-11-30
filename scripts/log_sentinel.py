@@ -173,16 +173,25 @@ class Sentinel:
             self.st["last_running"] = list(cur)
             save_state(self.st)   # persist baseline BEFORE the slow log sweep (timeout-safe)
             t0 = now()
+            timeouts = 0
             for name in names:
                 if now() - t0 > 150:   # aggregate sweep deadline — never blow the job timeout
                     self.record("docker", "minor",
                                 f"logs sweep deadline hit after {len(names)} containers — "
                                 f"remaining containers skipped this tick")
                     break
+                if timeouts > 3:
+                    # daemon-level wedge: repeated abandoned log streams LEAK in dockerd
+                    # and make it worse — stop hitting it, say so once
+                    self.record("docker", "crit",
+                                f">3 containers' docker logs hang — dockerd log subsystem is wedged; "
+                                f"skipping remaining log reads this tick (fix: sudo systemctl restart docker)")
+                    break
                 try:
                     lg = run(["docker", "logs", "--since", since, "--tail", "2000", name],
                              timeout=25)
                 except subprocess.TimeoutExpired as e:
+                    timeouts += 1
                     # one hung container must not abort the whole sweep
                     self.record(f"docker:{name}", "crit",
                                 f"docker logs hangs on container {name} (timed out 25s even for --tail) — "

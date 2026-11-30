@@ -25,7 +25,9 @@ IGNORE_RE = re.compile(
     r"no such file or directory.*nginx\.tmp"      # caddy/nginx tmp races
     r"|client.*reset by peer.*reading header"     # internet scanner noise on caddy
     r"|TLS handshake error.*no application protocol"  # scanners probing caddy
-    r"|http: TLS handshake error", re.I)
+    r"|http: TLS handshake error"
+    r"|Task .* succeeded in "   # celery success lines contain "'errors': 0" -> false minor
+    r"|storage.ensure_bucket_failed.*Could not connect", re.I)  # transient during docker restart
 UNIT_IGNORE_RE = re.compile(
     r"session \d+ opened|pam_unix"
     r"|Invalid user|Connection closed|Did not receive identification|Unable to negotiate"

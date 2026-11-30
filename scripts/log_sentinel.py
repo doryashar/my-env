@@ -71,7 +71,8 @@ def classify(line):
 
 
 def run(cmd, timeout=60):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                          errors="replace")   # never crash on non-UTF-8 container output
 
 
 class Sentinel:
@@ -170,15 +171,33 @@ class Sentinel:
                     self.record("docker", "minor",
                                 f"container {name} is no longer running (exited, no restart policy)")
             self.st["last_running"] = list(cur)
+            save_state(self.st)   # persist baseline BEFORE the slow log sweep (timeout-safe)
+            t0 = now()
             for name in names:
+                if now() - t0 > 150:   # aggregate sweep deadline — never blow the job timeout
+                    self.record("docker", "minor",
+                                f"logs sweep deadline hit after {len(names)} containers — "
+                                f"remaining containers skipped this tick")
+                    break
                 try:
                     lg = run(["docker", "logs", "--since", since, "--tail", "2000", name],
                              timeout=25)
-                except subprocess.TimeoutExpired:
+                except subprocess.TimeoutExpired as e:
                     # one hung container must not abort the whole sweep
                     self.record(f"docker:{name}", "crit",
                                 f"docker logs hangs on container {name} (timed out 25s even for --tail) — "
                                 f"container stdio wedged; restart usually fixes")
+                    # salvage whatever output arrived before the kill
+                    if e.stdout or e.stderr:
+                        for ln in ((e.stdout or b"") + (e.stderr or b"")).decode(
+                                "utf-8", errors="replace").splitlines()[-MAX_LINES_PER_SRC:]:
+                            sev = classify(ln)
+                            if sev:
+                                self.record(f"docker:{name}", sev, ln)
+                    continue
+                except Exception as e2:
+                    self.record(f"docker:{name}", "minor",
+                                f"docker logs failed on {name}: {type(e2).__name__}")
                     continue
                 lines = (lg.stdout + lg.stderr).splitlines()
                 for ln in lines[-MAX_LINES_PER_SRC:]:   # NEWEST lines, not oldest

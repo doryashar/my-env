@@ -26,8 +26,7 @@ IGNORE_RE = re.compile(
     r"|client.*reset by peer.*reading header"     # internet scanner noise on caddy
     r"|TLS handshake error.*no application protocol"  # scanners probing caddy
     r"|http: TLS handshake error"
-    r"|Task .* succeeded in "   # celery success lines contain "'errors': 0" -> false minor
-    r"|storage.ensure_bucket_failed.*Could not connect", re.I)  # transient during docker restart
+    r"|\bTask \S+\[[0-9a-f-]+\] succeeded in [\d.]+s: ", re.I)  # celery success lines contain "'errors': 0"
 UNIT_IGNORE_RE = re.compile(
     r"session \d+ opened|pam_unix"
     r"|Invalid user|Connection closed|Did not receive identification|Unable to negotiate"
@@ -63,10 +62,10 @@ def normalize(line):
 
 
 def classify(line):
-    if IGNORE_RE.search(line):
-        return None
     if CRIT_RE.search(line):
         return "crit"
+    if IGNORE_RE.search(line):
+        return None
     if MINOR_RE.search(line):
         return "minor"
     return None
@@ -87,6 +86,10 @@ class Sentinel:
         self.fails = 0          # sources that failed this tick
         self.total = 0          # all source checks this tick
         self.crit_out = []      # lines to print now
+        pc = self.st.get("pending_crit")
+        if pc:                  # crits recorded before a mid-sweep kill — re-emit, don't lose
+            self.crit_out.extend(pc)
+            self.st["pending_crit"] = []
         self.src_crit_budget = {}  # per-source crit cap against dedup-bypass spam
         self.digest_accum = self.st.setdefault("digest", {})  # minor sigs pending digest
 
@@ -173,30 +176,43 @@ class Sentinel:
                     self.record("docker", "minor",
                                 f"container {name} is no longer running (exited, no restart policy)")
             self.st["last_running"] = list(cur)
+            self.st["pending_crit"] = list(self.crit_out)   # survive mid-sweep kill
             save_state(self.st)   # persist baseline BEFORE the slow log sweep (timeout-safe)
             t0 = now()
             timeouts = 0
+            tmo = 25
+            # wedge latch: abandoned docker-logs streams leak in dockerd and made it
+            # daemon-wide wedged once — skip the log sweep while latched
+            if self.st.get("docker_logs_wedged_at") and \
+                    now() - self.st["docker_logs_wedged_at"] < 4 * 3600:
+                self.record("docker", "minor",
+                            "docker logs sweep skipped — wedge latch active (dockerd log subsystem)")
+                return
+            self.st["docker_logs_wedged_at"] = 0
             for name in names:
                 if now() - t0 > 150:   # aggregate sweep deadline — never blow the job timeout
                     self.record("docker", "minor",
                                 f"logs sweep deadline hit after {len(names)} containers — "
                                 f"remaining containers skipped this tick")
                     break
-                if timeouts > 3:
-                    # daemon-level wedge: repeated abandoned log streams LEAK in dockerd
-                    # and make it worse — stop hitting it, say so once
-                    self.record("docker", "crit",
-                                f">3 containers' docker logs hang — dockerd log subsystem is wedged; "
-                                f"skipping remaining log reads this tick (fix: sudo systemctl restart docker)")
-                    break
                 try:
                     lg = run(["docker", "logs", "--since", since, "--tail", "2000", name],
-                             timeout=25)
+                             timeout=tmo)
                 except subprocess.TimeoutExpired as e:
                     timeouts += 1
+                    if timeouts > 3:
+                        # daemon-level wedge: repeated abandoned log streams LEAK in dockerd
+                        # and make it worse — latch + stop hitting it, say so once
+                        self.st["docker_logs_wedged_at"] = now()
+                        self.record("docker", "crit",
+                                    "docker logs hangs on >3 containers — dockerd log subsystem is "
+                                    "wedged; skipping remaining log reads for 4h "
+                                    "(fix: sudo systemctl restart docker)")
+                        break
+                    tmo = 8   # after the first hang: fail fast on subsequent containers
                     # one hung container must not abort the whole sweep
                     self.record(f"docker:{name}", "crit",
-                                f"docker logs hangs on container {name} (timed out 25s even for --tail) — "
+                                f"docker logs hangs on container {name} (timed out {tmo}s even for --tail) — "
                                 f"container stdio wedged; restart usually fixes")
                     # salvage whatever output arrived before the kill
                     if e.stdout or e.stderr:
@@ -264,7 +280,9 @@ class Sentinel:
                 for ln in r.stdout.splitlines()[-MAX_LINES_PER_SRC:]:
                     if UNIT_IGNORE_RE.search(ln):
                         continue
-                    sev = classify(ln) or ("crit" if re.search(r"fatal|panic|OOM|Killed", ln, re.I) else "minor")
+                    sev = classify(ln)
+                    if sev is None:
+                        continue   # ignored (unit noise) — NOT downgraded to minor
                     if sev:
                         self.record(f"journal:{unit}", sev, ln)
                 self.tick_ok()
@@ -292,8 +310,15 @@ class Sentinel:
             shown = self.crit_out[:10]
             msg = "log-sentinel 🔎\n\n" + "\n\n".join(shown)
             if len(self.crit_out) > 10:
-                msg += f"\n\n(+{len(self.crit_out) - 10} more critical alerts suppressed — full counts in next digest)"
+                extra = self.crit_out[10:]
+                msg += f"\n\n(+{len(extra)} more critical alerts suppressed — counts go to the daily digest)"
+                for ln in extra:   # never silently dropped: overflow lands in the digest
+                    e = self.digest_accum.get("overflow")
+                    self.digest_accum["overflow"] = {
+                        "source": "crit-overflow", "line": (e["line"] + f" | +{len(extra)} crits") if e else "+crits overflowed this tick",
+                        "count": (e["count"] if e else 0) + 1, "first": now()}
             print(msg)
+        self.st["pending_crit"] = []   # delivered — don't re-emit next tick
         st["initialized"] = True
         save_state(st)
 

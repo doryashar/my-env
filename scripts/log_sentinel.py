@@ -26,7 +26,9 @@ IGNORE_RE = re.compile(
     r"|client.*reset by peer.*reading header"     # internet scanner noise on caddy
     r"|TLS handshake error.*no application protocol"  # scanners probing caddy
     r"|http: TLS handshake error"
-    r"|\bTask \S+\[[0-9a-f-]+\] succeeded in [\d.]+s: ", re.I)  # celery success lines contain "'errors': 0"
+    r"|\bTask \S+\[[0-9a-f-]+\] succeeded in [\d.]+s: "  # celery success lines contain "'errors': 0"
+    r"|successfully completed with \d+ successful tasks and 0 failed"  # meilisearch per-batch success INFO
+    r"|^[IWD]\d{4} \S+\.go:\d+: (assign count|topo failed to pick)", re.I)  # seaweedfs glog-INFO "failed" lines
 UNIT_IGNORE_RE = re.compile(
     r"session \d+ opened|pam_unix"
     r"|Invalid user|Connection closed|Did not receive identification|Unable to negotiate"

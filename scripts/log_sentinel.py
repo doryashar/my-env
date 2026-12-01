@@ -18,7 +18,8 @@ WINDOW_MIN = 16            # logs window per tick (>= cadence 15)
 MAX_LINES_PER_SRC = 200    # blowup guard
 MISSED_CRON_MIN = 30       # next_run_at overdue by this = alert
 
-CRIT_RE = re.compile(r"Traceback|FATAL|panic|OOM|out of memory|OutOfMemory|MemoryError|Killed|level=fatal|exited prematurely", re.I)
+CRIT_RE = re.compile(r"Traceback|FATAL|panic|OOM|out of memory|OutOfMemory|MemoryError|Killed|level=fatal|exited prematurely"
+                     r"|no writable volumes|not enough data nodes", re.I)
 MINOR_RE = re.compile(r"level=error|ERROR|\berror\b|failed|exception", re.I)
 # noise never worth reporting (verified harmless)
 IGNORE_RE = re.compile(
@@ -28,7 +29,7 @@ IGNORE_RE = re.compile(
     r"|http: TLS handshake error"
     r"|\bTask \S+\[[0-9a-f-]+\] succeeded in [\d.]+s: "  # celery success lines contain "'errors': 0"
     r"|successfully completed with \d+ successful tasks and 0 failed"  # meilisearch per-batch success INFO
-    r"|^[IWD]\d{4} \S+\.go:\d+: (assign count|topo failed to pick)", re.I)  # seaweedfs glog-INFO "failed" lines
+    r"|^[IWD]\d{4} .*\b(assign count|topo failed to pick)", re.I)  # seaweedfs glog-INFO "failed" verbosity lines
 UNIT_IGNORE_RE = re.compile(
     r"session \d+ opened|pam_unix"
     r"|Invalid user|Connection closed|Did not receive identification|Unable to negotiate"

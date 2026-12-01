@@ -18,7 +18,7 @@ WINDOW_MIN = 16            # logs window per tick (>= cadence 15)
 MAX_LINES_PER_SRC = 200    # blowup guard
 MISSED_CRON_MIN = 30       # next_run_at overdue by this = alert
 
-CRIT_RE = re.compile(r"Traceback|FATAL|panic|OOM|out of memory|OutOfMemory|MemoryError|Killed|level=fatal|exited prematurely"
+CRIT_RE = re.compile(r"Traceback|FATAL|\bpanic\b|\bOOM\b|out of memory|OutOfMemory|MemoryError|\bKilled\b|level=fatal|exited prematurely"
                      r"|no writable volumes|not enough data nodes", re.I)
 MINOR_RE = re.compile(r"level=error|ERROR|\berror\b|failed|exception", re.I)
 # noise never worth reporting (verified harmless)
@@ -33,7 +33,8 @@ IGNORE_RE = re.compile(
 UNIT_IGNORE_RE = re.compile(
     r"session \d+ opened|pam_unix"
     r"|Invalid user|Connection closed|Did not receive identification|Unable to negotiate"
-    r"|Disconnected from|Received disconnect", re.I)
+    r"|Disconnected from|Received disconnect"
+    r"|maximum authentication attempts exceeded", re.I)   # ssh scanner noise
 
 JOURNAL_UNITS = ["newsfeeder.service", "docker.service", "ssh.service"]
 
@@ -123,7 +124,13 @@ class Sentinel:
         if not self.first_run:
             budget = self.src_crit_budget.get(source, 0)
             if budget >= 3:
-                self.sigs[sig] = e               # count it, but no more alerts this tick
+                # budget-dropped crits are NEVER lost: count + land in the digest
+                self.sigs[sig] = e
+                acc = self.digest_accum.get(f"crit-budget:{sig}")
+                self.digest_accum[f"crit-budget:{sig}"] = {
+                    "source": f"crit-overflow {source}", "line": line.strip()[:200],
+                    "count": (acc["count"] if acc else 0) + 1,
+                    "first": acc["first"] if acc else e["first"]}
                 return
             cooled = now() - e["last_alert"] > COOLDOWN_H * 3600
             doubled = e["count"] >= max(2, prev_alert_count * 2)
@@ -139,6 +146,8 @@ class Sentinel:
             e["last_alert"] = now()
             e["alerted_at_count"] = e["count"]
             self.crit_out.append(out)
+            self.st["pending_crit"] = list(self.crit_out)   # a kill after this must not lose it
+            save_state(self.st)
         elif self.first_run:
             e["last_alert"] = now()              # seed quietly
             e["alerted_at_count"] = e["count"]
@@ -176,7 +185,9 @@ class Sentinel:
             self.restarts.update(cur)
             if not self.first_run:
                 for name in set(self.st.get("last_running", [])) - set(cur):
-                    self.record("docker", "minor",
+                    # own source per container — a shared 'docker' source would let the
+                    # 3-alert budget swallow restart alerts (and even the wedge crit)
+                    self.record(f"docker-exit:{name}", "minor",
                                 f"container {name} is no longer running (exited, no restart policy)")
             self.st["last_running"] = list(cur)
             self.st["pending_crit"] = list(self.crit_out)   # survive mid-sweep kill
@@ -185,18 +196,30 @@ class Sentinel:
             timeouts = 0
             tmo = 25
             # wedge latch: abandoned docker-logs streams leak in dockerd and made it
-            # daemon-wide wedged once — skip the log sweep while latched
+            # daemon-wide wedged once — skip the log sweep while latched, but probe
+            # a canary each tick to unlatch early once the daemon recovered
             if self.st.get("docker_logs_wedged_at") and \
                     now() - self.st["docker_logs_wedged_at"] < 4 * 3600:
-                self.record("docker", "minor",
-                            "docker logs sweep skipped — wedge latch active (dockerd log subsystem)")
-                return
+                canary = None
+                try:
+                    canary = run(["docker", "logs", "--tail", "1",
+                                  names[0] if names else "latch-probe"], timeout=5)
+                except Exception:
+                    canary = None
+                if canary is not None and canary.returncode == 0:
+                    self.st["docker_logs_wedged_at"] = 0   # recovered — unlatch, sweep normally
+                else:
+                    self.record("sentinel", "minor",
+                                "docker logs sweep skipped — wedge latch active (dockerd log subsystem)")
+                    return
             self.st["docker_logs_wedged_at"] = 0
+            processed = 0
             for name in names:
+                processed += 1
                 if now() - t0 > 150:   # aggregate sweep deadline — never blow the job timeout
-                    self.record("docker", "minor",
-                                f"logs sweep deadline hit after {len(names)} containers — "
-                                f"remaining containers skipped this tick")
+                    self.record("sentinel", "minor",
+                                f"logs sweep deadline hit — {processed - 1}/{len(names)} containers "
+                                f"scanned, remaining skipped this tick")
                     break
                 try:
                     lg = run(["docker", "logs", "--since", since, "--tail", "2000", name],
@@ -230,10 +253,14 @@ class Sentinel:
                                 f"docker logs failed on {name}: {type(e2).__name__}")
                     continue
                 lines = (lg.stdout + lg.stderr).splitlines()
-                for ln in lines[-MAX_LINES_PER_SRC:]:   # NEWEST lines, not oldest
+                matched = 0
+                for ln in reversed(lines):   # newest FIRST: a flood can't push crits out of the cap
+                    if matched >= MAX_LINES_PER_SRC:
+                        break
                     sev = classify(ln)
                     if sev:
                         self.record(f"docker:{name}", sev, ln)
+                        matched += 1
             self.tick_ok()
         except Exception as e:
             self.tick_fail()
@@ -273,26 +300,40 @@ class Sentinel:
             self.record("cron", "crit", f"sentinel could not read jobs.json: {type(e).__name__} {e}")
 
     def check_journal(self):
-        for unit in JOURNAL_UNITS:
+        # kernel ring: memcg OOM kills surface here when the app doesn't log them
+        for kargs, ksrc in ((["-k"], "journal:kernel"),
+                            ([], None)):
             try:
-                r = run(["journalctl", "-u", unit, "-p", "err", "--since",
-                         f"-{WINDOW_MIN} min", "--no-pager", "-o", "cat",
-                         "-n", str(MAX_LINES_PER_SRC)], timeout=60)
-                if r.returncode != 0:
-                    raise RuntimeError(r.stderr.strip()[:120])
-                for ln in r.stdout.splitlines()[-MAX_LINES_PER_SRC:]:
-                    if UNIT_IGNORE_RE.search(ln):
-                        continue
-                    sev = classify(ln)
-                    if sev is None:
-                        continue   # ignored (unit noise) — NOT downgraded to minor
-                    if sev:
-                        self.record(f"journal:{unit}", sev, ln)
-                self.tick_ok()
+                args = ["journalctl"] + kargs + ["-p", "err", "--since",
+                        f"-{WINDOW_MIN} min", "--no-pager", "-o", "cat",
+                        "-n", str(MAX_LINES_PER_SRC)]
+                if ksrc is None:   # per-unit loop
+                    for unit in JOURNAL_UNITS:
+                        self._one_journal(unit, args + ["-u", unit])
+                else:
+                    self._one_journal(ksrc, args)
             except Exception as e:
                 self.tick_fail()
-                self.record(f"journal:{unit}", "minor",
+                self.record("sentinel", "minor",
                             f"sentinel could not read journal: {type(e).__name__} {e}")
+
+    def _one_journal(self, src, args):
+        try:
+            r = run(args, timeout=60)
+            if r.returncode != 0:
+                raise RuntimeError(r.stderr.strip()[:120])
+            for ln in r.stdout.splitlines()[-MAX_LINES_PER_SRC:]:
+                if UNIT_IGNORE_RE.search(ln):
+                    continue
+                sev = classify(ln)
+                if sev:
+                    self.record(f"journal:{src}" if not src.startswith("journal:")
+                                else src, sev, ln)
+            self.tick_ok()
+        except Exception as e:
+            self.tick_fail()
+            self.record(f"journal:{src}", "minor",
+                        f"sentinel could not read journal: {type(e).__name__} {e}")
 
     # ---------- modes ----------
     def run_check(self):
@@ -314,12 +355,12 @@ class Sentinel:
             msg = "log-sentinel 🔎\n\n" + "\n\n".join(shown)
             if len(self.crit_out) > 10:
                 extra = self.crit_out[10:]
-                msg += f"\n\n(+{len(extra)} more critical alerts suppressed — counts go to the daily digest)"
-                for ln in extra:   # never silently dropped: overflow lands in the digest
-                    e = self.digest_accum.get("overflow")
-                    self.digest_accum["overflow"] = {
-                        "source": "crit-overflow", "line": (e["line"] + f" | +{len(extra)} crits") if e else "+crits overflowed this tick",
-                        "count": (e["count"] if e else 0) + 1, "first": now()}
+                msg += f"\n\n(+{len(extra)} more critical alerts suppressed — full text in the daily digest)"
+                ov = self.digest_accum.setdefault(
+                    "crit-overflow", {"source": "crit-overflow", "line": "", "count": 0, "first": now()})
+                ov["count"] += len(extra)
+                for al in extra[:30]:   # keep content: cooldown means these never re-print
+                    ov["line"] = (ov["line"] + "\n• " + al.splitlines()[0][:140]).strip()[:700]
             print(msg)
         self.st["pending_crit"] = []   # delivered — don't re-emit next tick
         st["initialized"] = True

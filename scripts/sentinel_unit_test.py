@@ -33,6 +33,7 @@ s2.tick_fail(); s2.tick_fail(); s2.tick_fail()
 print("T5 all-fail counters detectable:", "PASS" if (s2.fails == 3 and s2.total == 3) else "FAIL")
 
 s3 = ls.Sentinel()
+s3.crit_out.clear()   # T1's save seeded pending_crit into this instance
 for i in range(6):
     tok = "abcdefghijklmnop"[: i + 4]          # unique LETTER tokens (hex normalize can't merge)
     s3.record("spammy", "crit", f"case-{tok} error line")

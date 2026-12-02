@@ -113,15 +113,6 @@ if [[ $- == *i* ]]; then
         env_debug "SHOW_DUFF=off (set 'on' to enable)"
     fi
 
-    if [[ "$SHOW_NEOFETCH" = "on" ]]; then
-        env_debug "SHOW_NEOFETCH=on, running neofetch"
-        if command -v neofetch &>/dev/null; then
-            neofetch
-        fi
-    else
-        env_debug "SHOW_NEOFETCH=off (set 'on' to enable)"
-    fi
-
     # Status checks
     if type kuma_status &>/dev/null; then
         env_debug "Calling kuma_status"

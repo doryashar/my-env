@@ -6,12 +6,26 @@ listing on street+rooms+sqm, reported with price delta), or a PRICE DROP.
 First run seeds the state silently. 3+ consecutive empty scrapes -> one-time alarm.
 State: ~/.hermes/cron/yad2-ra-watch-state.json  (seen + archive of removed listings)
 """
-import asyncio, json, os, re, sys, time
+import asyncio, json, os, re, subprocess, sys, time
 from patchright.async_api import async_playwright
 
 STATE_FILE = os.path.expanduser("~/.hermes/cron/yad2-ra-watch-state.json")
 FORSALE_MAX = 12_000_000   # report new buys at/under this
 RENT_MAX = 20_000          # report new rentals at/under this
+
+# Hard wall-clock budget (seconds since main() entry). The cron gateway kills
+# the process at 300s and a killed process loses its printed report, so every
+# browser action must finish inside TOTAL_BUDGET. Each page/item start is gated
+# on enough remaining time to cover a worst-case page (goto 60s + waits).
+_T0 = 0.0
+TOTAL_BUDGET = 260.0
+
+
+def _remaining() -> float:
+    # lazy T0: if scrape() runs without main() (offline tests), _T0 stays 0 →
+    # treat as "just started" rather than a huge negative remaining budget
+    t0 = _T0 or time.monotonic()
+    return TOTAL_BUDGET - (time.monotonic() - t0)
 URLS = {
     "forsale": "https://www.yad2.co.il/realestate/forsale/tel-aviv-area?area=1&city=5000&neighborhood=197",
     "rent": "https://www.yad2.co.il/realestate/rent/tel-aviv-area?area=1&city=5000&neighborhood=197",
@@ -69,21 +83,41 @@ def fingerprint(section, street, rnum, sqm):
 
 async def scrape():
     """walk the paginated list, read each page's __NEXT_DATA__ feed (full data incl.
-    agency + photos — the DOM is virtualized and useless)"""
+    agency + photos — the DOM is virtualized and useless)
+
+    Budget-gated: each page start requires enough remaining wall-clock; on
+    exhaustion return (partial feed, partial=True). main() then forces the
+    degraded guard (freeze misses, no peak re-baseline — GLM 5.4: a partial
+    feed must never erode the guard or punish absent listings)."""
     out = {}
+    partial = False
     feed_arrays = ("yad2", "platinum", "kingOfTheHar", "trio", "booster",
                    "leadingBroker", "lookalike")
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=False, args=["--enable-unsafe-swiftshader"])
+    if _remaining() < 95.0:
+        print("budget: no time to launch — returning partial/empty", file=sys.stderr)
+        return {}, True
+    p = await async_playwright().start()
+    try:
+        browser = await p.chromium.launch(
+            headless=False, timeout=20_000,
+            args=["--enable-unsafe-swiftshader", "--yad2-ra-watch"])
         ctx = await browser.new_context(locale="he-IL", viewport={"width": 1400, "height": 1000})
         pg = await ctx.new_page()
         for section, url in URLS.items():
+            if _remaining() < 75.0:
+                partial = True
+                print(f"budget: skipping section {section} — partial feed", file=sys.stderr)
+                break
             page = 1
             total_pages = 1
             while page <= total_pages and page <= 12:
+                if _remaining() < 75.0:
+                    partial = True
+                    print(f"budget: mid-{section} — partial feed", file=sys.stderr)
+                    break
                 purl = url + (f"&page={page}" if page > 1 else "")
                 try:
-                    await pg.goto(purl, wait_until="domcontentloaded", timeout=90_000)
+                    await pg.goto(purl, wait_until="domcontentloaded", timeout=60_000)
                     await pg.wait_for_timeout(7_000)
                     try:
                         await pg.get_by_text("הבנתי", exact=True).first.click(timeout=3000)
@@ -140,9 +174,21 @@ async def scrape():
                     page += 1
                 except Exception as e:
                     print(f"{section} p{page} fail: {type(e).__name__}", file=sys.stderr)
+                    partial = True  # truncated feed — never re-baseline peak on it
                     break
-        await browser.close()
-    return out
+    finally:
+        # No graceful teardown at all: browser.close()/p.stop() can hang past
+        # asyncio.wait_for (patchright awaits don't always answer cancellation,
+        # 2026-12-02 x3). Kill OUR processes hard by marker arg — the objects
+        # leak, the process exits right after, nothing is lost.
+        try:
+            subprocess.run(["pkill", "-f", "chromium.*yad2-ra-watch"], check=False)
+        except OSError:
+            pass
+        # no driver pkill: the driver is our child — our exit closes its stdio
+        # and it self-terminates (an unscoped driver pattern would hit other
+        # concurrent patchright users on this host)
+    return out, partial
 
 
 async def fetch_snapshots(lids):
@@ -152,14 +198,24 @@ async def fetch_snapshots(lids):
         return {}
     os.makedirs(LISTINGS_DIR, exist_ok=True)
     snaps = {}
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=False, args=["--enable-unsafe-swiftshader"])
+    if _remaining() < 95.0:
+        print("budget: no time to launch — snapshots skipped", file=sys.stderr)
+        return snaps
+    p = await async_playwright().start()
+    try:
+        browser = await p.chromium.launch(
+            headless=False, timeout=20_000,
+            args=["--enable-unsafe-swiftshader", "--yad2-ra-watch"])
         ctx = await browser.new_context(locale="he-IL", viewport={"width": 1400, "height": 1000})
         pg = await ctx.new_page()
-        for lid in lids:
+        for idx, lid in enumerate(lids):
+            if _remaining() < 80.0:
+                print(f"budget: skipping {len(lids) - idx}/{len(lids)} snapshots",
+                      file=sys.stderr)
+                break
             try:
                 await pg.goto(f"https://www.yad2.co.il/realestate/item/tel-aviv-area/{lid}",
-                              wait_until="domcontentloaded", timeout=90_000)
+                              wait_until="domcontentloaded", timeout=60_000)
                 await pg.wait_for_timeout(8_000)
                 try:
                     await pg.get_by_text("הבנתי", exact=True).first.click(timeout=3000)
@@ -205,21 +261,35 @@ async def fetch_snapshots(lids):
                 os.replace(tmp, path)
             except Exception as e:
                 print(f"snapshot {lid} failed: {type(e).__name__}", file=sys.stderr)
-        await browser.close()
+    finally:
+        # No graceful teardown at all: browser.close()/p.stop() can hang past
+        # asyncio.wait_for (patchright awaits don't always answer cancellation,
+        # 2026-12-02 x3). Kill OUR processes hard by marker arg — the objects
+        # leak, the process exits right after, nothing is lost.
+        try:
+            subprocess.run(["pkill", "-f", "chromium.*yad2-ra-watch"], check=False)
+        except OSError:
+            pass
+        # no driver pkill: the driver is our child — our exit closes its stdio
+        # and it self-terminates (an unscoped driver pattern would hit other
+        # concurrent patchright users on this host)
     return snaps
 
 
 def main():
+    global _T0
+    _T0 = time.monotonic()
     st = load_state()
     seen = st.setdefault("seen", {})
     archive = st.setdefault("archive", {})
     fails = st.get("consec_fails", 0)
     first_run = not seen
+    partial = False
     try:
-        cur = asyncio.run(scrape())
+        cur, partial = asyncio.run(scrape())
     except Exception as e:
         print(f"scrape crashed: {type(e).__name__}", file=sys.stderr)
-        cur = {}
+        cur, partial = {}, False
 
     if not cur:
         st["consec_fails"] = fails + 1
@@ -245,9 +315,10 @@ def main():
     houses_now = sum(1 for v in cur.values() if any(t in v["ptype"] for t in KEEP_TYPES))
     peak = st.get("peak_houses", 0)
     st["peak_houses"] = max(peak, houses_now)
-    degraded = peak >= 8 and houses_now < peak * 0.85
-    if degraded:
+    degraded = partial or (peak >= 8 and houses_now < peak * 0.85)
+    if degraded and not partial:
         # re-baseline so genuine market shrink doesn't freeze pruning forever
+        # (NEVER on partial scrapes — GLM 5.4: that erodes the guard)
         st["peak_houses"] = houses_now
 
     reports = []
@@ -406,3 +477,8 @@ def main():
 
 if __name__ == "__main__":
     main()
+    # Report is printed; playwright/xvfb teardown can hang (2026-12-02: 30s+
+    # post-work hang) and a hang past the cron's 300s kill loses the report.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)

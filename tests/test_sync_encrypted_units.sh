@@ -128,4 +128,52 @@ else
     echo -e "${YELLOW}SKIP${NC} age-keygen not found - round-trip test skipped"
 fi
 
+# --- Test 5: one identity file per run, removed by cleanup (needs age) --
+# get_age_identity_file used to be called inside $(...), so the variable
+# that remembers the file was lost: every decrypted file left a plaintext
+# copy of the key in a temp file that cleanup could not find.
+if command -v age-keygen &>/dev/null; then
+    REAL_AGE=$(command -v age)
+    AGE_CALLS_LOG="$TEST_DIR/age-calls"
+    cat > "$TEST_DIR/bin/age" <<EOF
+#!/bin/bash
+echo "\$*" >> "$AGE_CALLS_LOG"
+exec "$REAL_AGE" "\$@"
+EOF
+    chmod +x "$TEST_DIR/bin/age"
+    hash -r  # bash cached the real age path in the round-trip test above
+
+    MANY="$TEST_DIR/many"
+    mkdir -p "$MANY/enc" "$MANY/dec"
+    for i in 1 2 3 4 5; do
+        echo "content-$i" > "$MANY/plain$i"
+        encrypt_file "$MANY/plain$i" "$MANY/enc/file$i.age"
+    done
+    : > "$AGE_CALLS_LOG"
+
+    decrypt_recursive "$MANY/enc" "$MANY/dec" >/dev/null 2>&1
+    rc=$?
+    assert_exit_code 0 "$rc" "decrypt_recursive decrypts five files"
+    assert_equals 5 "$(find "$MANY/dec" -type f | wc -l)" \
+      "all five files are decrypted"
+
+    used=$(sed -n 's/.* -i \([^ ]*\) .*/\1/p' "$AGE_CALLS_LOG" | sort -u)
+    assert_equals 1 "$(printf '%s\n' "$used" | grep -c .)" \
+      "every file is decrypted with one identity file"
+    assert_equals "$_AGE_IDENTITY_FILE" "$used" \
+      "that file is the one the cleanup knows about"
+
+    cleanup
+    assert_equals "" "$_AGE_IDENTITY_FILE" "cleanup forgets the identity file"
+    # shellcheck disable=SC2086
+    for leaked in $used; do
+        assert_file_not_exists "$leaked" "cleanup removed $leaked"
+    done
+    # passes or fails, leave nothing behind in /tmp
+    # shellcheck disable=SC2086
+    rm -f $used
+else
+    echo -e "${YELLOW}SKIP${NC} age-keygen not found - identity file test skipped"
+fi
+
 print_test_summary

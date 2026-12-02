@@ -46,15 +46,16 @@ _cleanup_age_identity() {
 # Only one EXIT trap is allowed per shell; cleanup() chains both.
 # (Do NOT add a second `trap … EXIT` here — it would replace cleanup.)
 
-get_age_identity_file() {
+# Write AGE_SECRET to a private identity file, once. Call it as a plain
+# command, never inside $(...): the assignment would be lost with the
+# subshell, and cleanup would never find (or remove) the file.
+ensure_age_identity() {
   if [[ -n "$_AGE_IDENTITY_FILE" ]]; then
-    echo "$_AGE_IDENTITY_FILE"
-    return
+    return 0
   fi
   _AGE_IDENTITY_FILE=$(mktemp)
   chmod 600 "$_AGE_IDENTITY_FILE"
-  echo "$AGE_SECRET" > "$_AGE_IDENTITY_FILE"
-  echo "$_AGE_IDENTITY_FILE"
+  printf '%s\n' "$AGE_SECRET" > "$_AGE_IDENTITY_FILE"
 }
 
 # Ensure age encryption tool is installed
@@ -162,13 +163,16 @@ decrypt_file() {
   local source="$1"
   local dest="$2"
   local temp_file
+  local identity_file
   temp_file=$(mktemp "${TEMP_DIR}/decrypted_temp.XXXXXX")
+  ensure_age_identity
+  identity_file="$_AGE_IDENTITY_FILE"
 
   # Create destination directory if it doesn't exist
   mkdir -p "$(dirname "$dest")"
 
   # Decrypt the file
-  age -d -i "$(get_age_identity_file)" -o "$temp_file" "$source" #Instead of using -i $IDENTITY_FILE
+  age -d -i "$identity_file" -o "$temp_file" "$source"
 
   # Check if it's a tar archive (directory)
   if tar -tf "$temp_file" &> /dev/null; then
@@ -229,14 +233,16 @@ decrypt_recursive() {
   
   mkdir -p "$dest_dir"
   
-  find "$source_dir" -type f -name "*.age" | while read -r file; do
+  # The loop runs in this shell, not in a pipeline: ensure_age_identity
+  # must set _AGE_IDENTITY_FILE in the shell whose cleanup removes it.
+  while read -r file; do
     rel_path="${file#$source_dir/}"
     rel_path="${rel_path%.age}"  # Remove .age extension
     dest_file="$dest_dir/$rel_path"
     mkdir -p "$(dirname "$dest_file")"
     decrypt_file "$file" "$dest_file"
     info "Decrypted: $rel_path"
-  done
+  done < <(find "$source_dir" -type f -name "*.age")
 }
 
 # Generate hash file for directory contents
@@ -918,8 +924,12 @@ show_file_diff() {
     if [[ "$change_type" == "remote" ]]; then
         local temp_file="$TEMP_DIR/remote_decrypted_temp_$$.txt"
 
-        git show HEAD:"$encrypted_file" 2>/dev/null | age -d -i "$(get_age_identity_file)" -o "$TEMP_DIR/current_decrypted" 2>/dev/null || true
-        git show @{upstream}:"$encrypted_file" 2>/dev/null | age -d -i "$(get_age_identity_file)" -o "$TEMP_DIR/remote_decrypted" 2>/dev/null || true
+        local identity_file
+        ensure_age_identity
+        identity_file="$_AGE_IDENTITY_FILE"
+
+        git show HEAD:"$encrypted_file" 2>/dev/null | age -d -i "$identity_file" -o "$TEMP_DIR/current_decrypted" 2>/dev/null || true
+        git show @{upstream}:"$encrypted_file" 2>/dev/null | age -d -i "$identity_file" -o "$TEMP_DIR/remote_decrypted" 2>/dev/null || true
 
         if [[ -f "$TEMP_DIR/current_decrypted" ]] && [[ -f "$TEMP_DIR/remote_decrypted" ]]; then
             if command_exists diff; then
@@ -1021,6 +1031,10 @@ main() {
     chmod 600 "$age_cache"
     info "Cached age identity to $age_cache"
   fi
+
+  # One private identity file for every decryption in this run; the EXIT
+  # trap removes it
+  ensure_age_identity
 
   # Create necessary directories
   mkdir -p "$TEMP_DIR"
@@ -1148,6 +1162,9 @@ main() {
     show_changed_files_and_confirm "local"
 
     info "Encrypting and pushing local changes..."
+
+    # The decrypted tree must never be group/world readable, on this path too
+    chmod -R go-rwx "$DECRYPTED_DIR"
 
     #TODO: sync only files that were changed / added / removed
 

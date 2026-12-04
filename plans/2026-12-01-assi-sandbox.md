@@ -83,6 +83,30 @@ filtering adds moving parts).
 9. Rollback: stop assi-box, point cron paths back to host, restart host wahermes
    (all state lives in /srv/assi, host-readable — zero data lock-in).
 
+## Origin gate hardening (SHIPPED 2026-12-01 — part of the sandbox contract)
+
+`/usr/local/bin/assi-escalation-gate` (root:root 755, sudoers: ubuntu may run
+only this via `sudo`) — the escalation lane's origin decision lives HERE, not in
+any prompt Assi can reach:
+- Every pending escalations.json entry claiming `is_me: true` is re-verified
+  against events.jsonl by `msg_id` (must exist, must be out-device/is_me).
+- Verified entries get `origin_verified: true` + `verified_task` = the AUTHORITATIVE
+  message text from events.jsonl (the handler executes that text, not the entry's
+  task text — a fabricated task around a real Dor message is defanged).
+- Unprovable entries are auto-rejected: `done: true`,
+  result "נדחה: האצלה מותרת רק לבקשות מהמספר של דור עצמו".
+- escalations.json ownership/mode preserved on rewrite (verified).
+- Verified live: fake is_me+fake msg_id → auto-rejected; real out-device msg_id →
+  stamped with the true text.
+The escalation-handler prompt instructs: run the gate first, execute ONLY
+origin_verified entries' verified_task, never decide origin itself.
+
+In-sandbox hardening for this gate (build phase must include):
+- events.jsonl is mounted READ-ONLY into the agent's view (the daemon writes it
+  via its own uid — uid separation inside the container: daemon 10001 rw,
+  agent 10002 ro). This removes the residual forge-events attack.
+- The gate script stays on the HOST (root-owned), never enters the container.
+
 ## Effort & risk
 
 - ~half a day. Biggest risks: himalaya config split (password quoting — known

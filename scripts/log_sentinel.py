@@ -36,6 +36,17 @@ UNIT_IGNORE_RE = re.compile(
     r"|Disconnected from|Received disconnect"
     r"|maximum authentication attempts exceeded", re.I)   # ssh scanner noise
 
+# Per-container minor-noise suppression (Dor-approved noise decisions).
+# Applied ONLY to classify()==minor results — CRIT always wins first (a sloppy
+# scoped pattern must never silence a Traceback on that container).
+SCOPED_MINOR_IGNORE = {
+    "ailaw-review-pg": re.compile(       # GLM review-pipeline test DB (2026-12-04)
+        r"relation \"core_[a-z_]+\" does not exist"          # queried pre-migration
+        r"|current transaction is aborted"                    # cascade of the above
+        r"|database \"(test_)?gate\" already exists"           # pipeline create/drop cycle
+        r"|storage\.ensure_bucket_failed", re.I),
+}
+
 JOURNAL_UNITS = ["newsfeeder.service", "docker.service", "ssh.service"]
 
 
@@ -258,6 +269,9 @@ class Sentinel:
                     if matched >= MAX_LINES_PER_SRC:
                         break
                     sev = classify(ln)
+                    if sev == "minor" and name in SCOPED_MINOR_IGNORE \
+                            and SCOPED_MINOR_IGNORE[name].search(ln):
+                        continue   # Dor-approved per-container noise decision
                     if sev:
                         self.record(f"docker:{name}", sev, ln)
                         matched += 1

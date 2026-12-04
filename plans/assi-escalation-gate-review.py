@@ -62,12 +62,24 @@ def main():
         else:
             e['origin_verified'] = False
     if changed:
-        st = os.stat(ESC)  # capture ORIGINAL owner before replacing
+        st = os.lstat(ESC) if os.path.lexists(ESC) else None  # lstat: never follow a planted symlink
         tmp = ESC + '.tmp'
-        json.dump(esc, open(tmp, 'w'), ensure_ascii=False)
-        os.chown(tmp, st.st_uid, st.st_gid)
-        os.chmod(tmp, st.st_mode & 0o777)
-        os.replace(tmp, ESC)
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o664)
+            with os.fdopen(fd, 'w') as f:
+                json.dump(esc, f, ensure_ascii=False)
+            if st:
+                fd2 = os.open(tmp, os.O_RDONLY | os.O_NOFOLLOW)
+                os.fchown(fd2, st.st_uid, st.st_gid)
+                os.fchmod(fd2, st.st_mode & 0o777)
+                os.close(fd2)
+            os.replace(tmp, ESC)  # rename replaces (not follows) any symlink at ESC
+        except OSError as e:
+            # EEXIST (O_EXCL collision) / ELOOP (planted symlink) — refuse, never fail-open
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            print(f'gate: write refused ({e}) — possible tampering; entries stay unverified')
+            return
     n_ok = sum(1 for e in esc if isinstance(e, dict) and not e.get('done') and e.get('origin_verified'))
     print(f'gate: {n_ok} verified pending entries')
 

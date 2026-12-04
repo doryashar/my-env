@@ -1,0 +1,9 @@
+[Unit]
+Description=assi-box daily maintenance — prune container sessions + cap cron usage audit (no-unbounded-storage rule)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/docker exec assi-box hermes sessions prune --older-than 10d
+# keep only the most recent 2000 lines of the cron usage audit
+ExecStart=/bin/sh -c 'F=/srv/assi/hermes-home/cron/usage_audit.jsonl; if [ -f "$F" ] && [ "$(wc -l < "$F")" -gt 2000 ]; then tail -n 2000 "$F" > "$F.tmp" && mv "$F.tmp" "$F"; fi'
+ExecStartPost=/usr/bin/docker exec assi-box hermes sessions stats

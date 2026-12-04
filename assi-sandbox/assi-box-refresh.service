@@ -1,0 +1,6 @@
+[Unit]
+Description=Restart assi-box once daily (re-resolves ro events.jsonl binds after log rotation)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl restart assi-box.service

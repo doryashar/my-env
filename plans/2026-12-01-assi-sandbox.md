@@ -107,6 +107,25 @@ In-sandbox hardening for this gate (build phase must include):
   agent 10002 ro). This removes the residual forge-events attack.
 - The gate script stays on the HOST (root-owned), never enters the container.
 
+## Review response (GLM 5.4 review 2026-12-01, 12 findings — plan REVISED)
+
+1. Gate tmp symlink attack (CRITICAL) — FIXED & verified: tmp created with
+   O_EXCL|O_NOFOLLOW, meta via fd ops, rename-not-follow; planted symlink →
+   write refused (rc=0, entries stay unverified, fail-safe).
+2. "Prompt-enforced sandbox" (CRITICAL) — ACCEPTED: a host-shell terminal can
+   never be caged by a wrapper the LLM invokes. REVISED ARCHITECTURE: Assi's
+   cron jobs run INSIDE the container — a containerized Hermes gateway
+   (assi-box) executing the watchdog/qa-loop/inbox jobs with terminal =
+   container shell (uid 10002, no docker socket, no host paths). The main
+   gateway (ubuntu) keeps only the orchestrator role. Assi's outputs reach
+   WhatsApp via the mounted wahermes outbox (files — no Telegram tokens needed
+   inside). cron definitions for Assi's jobs live in the container gateway's
+   own config; the host gateway's copies are removed to avoid double-firing.
+3. Wrapper/pinning (HIGH) — moot under (2) (no docker exec path at all); the
+   container itself runs --user 10002:10002, cap-drop, read-only rootfs, and
+   ubuntu is REMOVED from the docker group only if Assi never needs docker ops
+   (the main gateway's own docker use is unaffected by container internals).
+
 ## Effort & risk
 
 - ~half a day. Biggest risks: himalaya config split (password quoting — known

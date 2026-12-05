@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""agent-log-reviewer — periodic LLM review of the log-sentinel's assi-box
+agent-error queue (state['agent_review_queue']).
+
+The log sentinel routes assi-box `agent.tool_executor ... returned error`
+lines (the LLM agent's own failed exploratory commands, which embed
+Tracebacks) into the queue instead of alerting. This script sends the
+accumulated batch to an LLM for judgment: only REAL issues get printed
+(cron delivers stdout to Telegram — empty stdout sends nothing).
+
+Exit codes / stdout contract:
+  empty queue        -> exit 0, print NOTHING
+  reviewed, clean    -> exit 0, print NOTHING
+  issues found       -> compact alarm block on stdout, exit 0
+  ANY internal fault -> one-line alert on stdout, exit 1
+
+Usage: agent_log_reviewer.py [STATE_FILE_COPY]
+       (optional arg = path to a COPY of the state file — tests only; live
+        state is never touched except for the reviewed-entry clear at the end)
+
+Invocation note (known opencode quirk): primary attempt pipes the payload on
+stdin; if stdout comes back empty or mentions 'permission requested', it
+retries ONCE with the payload as a file in opencode's cwd.
+"""
+import json, os, re, shlex, shutil, subprocess, sys, time
+
+DEF_STATE = os.path.expanduser("~/.hermes/cron/log-sentinel-state.json")
+SCRATCH = "/home/ubuntu/.hermes/cache/scratch"
+MODEL = "zai-coding-plan/glm-5.4"
+OC_BIN = shutil.which("opencode") or os.path.expanduser(
+    "~/.npm-global/bin/opencode")
+QUEUE_KEY = "agent_review_queue"
+OC_TIMEOUT = 540   # stay under the cron job timeout
+
+CONTEXT = (
+    "These log lines are accumulated tool errors from an LLM coding agent "
+    "running inside the 'assi-box' docker container: its own exploratory "
+    "shell/python commands that returned errors. Failures are NORMAL work "
+    "friction IF the agent self-recovered (tried something else and moved on). "
+    "An ISSUE is: the same command failing repeatedly across hours, failures "
+    "indicating data loss/corruption/broken functionality, the agent stuck in "
+    "a loop retrying the same command, or the box's own process crashing. "
+    "Entries may carry a 'count' (>1 = the exact same line recurred) and a "
+    "'last_ts' (most recent occurrence) — treat high counts as evidence of a "
+    "repeated failure, not independent events."
+)
+
+PROMPT_TMPL = (
+    "You are triaging accumulated tool-error log lines from an LLM agent "
+    "({src}.json on {via}).\n\n" + CONTEXT + "\n\n"
+    "Review EVERY entry. Decide which are noise and which are real issues.\n"
+    "Respond with STRICT JSON only — no prose before or after it, no markdown "
+    "fences, exactly this schema:\n"
+    '{{"issues":[{{"severity":"high|medium","summary":"<one line>",'
+    '"evidence":"<the log line / pattern that proves it>"}}],"noise_count":N}}\n'
+    "N = number of entries you judged to be harmless noise. If everything is "
+    "noise, output an empty issues array. Do the review yourself, fully "
+    "sequentially — do NOT dispatch subagents."
+)
+
+
+def fail(msg):
+    print(f"🔴 agent-log-reviewer: {msg}")
+    sys.exit(1)
+
+
+def run_oc(args, cwd, stdin_text=None):
+    try:
+        return subprocess.run(args, cwd=cwd, input=stdin_text,
+                              capture_output=True, text=True, errors="replace",
+                              timeout=OC_TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return None
+
+
+def parse_verdict(text):
+    """Tolerant strict-JSON extraction: strips markdown fences, slices the
+    outermost {..} block."""
+    if not text:
+        return None
+    t = re.sub(r"```[a-zA-Z]*", "", text).strip()
+    i, j = t.find("{"), t.rfind("}")
+    if i < 0 or j <= i:
+        return None
+    try:
+        v = json.loads(t[i:j + 1])
+    except Exception:
+        return None
+    return v if isinstance(v, dict) else None
+
+
+def main():
+    state_path = sys.argv[1] if sys.argv[1:] else DEF_STATE
+    try:
+        with open(state_path) as f:
+            st = json.load(f)
+    except Exception as e:
+        fail(f"cannot read state {state_path}: {type(e).__name__}")
+    queue = st.get(QUEUE_KEY) or []
+    if not queue:
+        sys.exit(0)   # nothing accumulated — silence
+
+    os.makedirs(SCRATCH, exist_ok=True)
+    tag = time.strftime("%Y%m%d-%H%M%S")
+    pjson = os.path.join(SCRATCH, f"agent_review_payload_{tag}.json")
+    try:
+        with open(pjson, "w") as f:
+            json.dump({"context": CONTEXT, "entries": queue}, f,
+                      ensure_ascii=False, indent=1)
+    except Exception as e:
+        fail(f"cannot write payload: {type(e).__name__}")
+
+    prompt = PROMPT_TMPL.format(src=QUEUE_KEY, via="stdin")
+    out = run_oc(["bash", "-c",
+                  f"cat {shlex.quote(pjson)} | {shlex.quote(OC_BIN)} run "
+                  f"-m {shlex.quote(MODEL)} {shlex.quote(prompt)}"], SCRATCH)
+    r = parse_verdict(out.stdout if out else "")
+    if r is None:
+        # known quirk: opencode sometimes rejects /dev/stdin — retry once with
+        # the payload as a FILE in the cwd, instruction to read that file
+        prompt2 = PROMPT_TMPL.format(src=pjson, via="the cwd (read that file)")
+        out = run_oc([OC_BIN, "run", "-m", MODEL, "--auto", prompt2], SCRATCH)
+        r = parse_verdict(out.stdout if out else "")
+    if r is None:
+        err = (out.stderr or "")[-200:].replace("\n", " ") if out else "opencode failed to run"
+        fail(f"LLM review produced no parseable verdict (payload: {pjson}): {err}")
+
+    issues = r.get("issues") or []
+    noise = r.get("noise_count")
+    if issues:
+        n_noise = noise if isinstance(noise, int) else "?"
+        print(f"🟠 agent-error review (assi-box) — {len(issues)} issue(s), "
+              f"{n_noise} noise entries:")
+        for it in issues:
+            if not isinstance(it, dict):
+                continue
+            print(f"• [{it.get('severity', '?')}] {it.get('summary', '')} — "
+                  f"{it.get('evidence', '')}")
+
+    # clear reviewed entries: read-modify-write so a concurrent sentinel append
+    # (new entries added between our read and this write) is not lost
+    reviewed = {(e.get("ts"), e.get("line")) for e in queue}
+    try:
+        with open(state_path) as f:
+            fresh = json.load(f)
+        fresh[QUEUE_KEY] = [e for e in (fresh.get(QUEUE_KEY) or [])
+                            if (e.get("ts"), e.get("line")) not in reviewed]
+        tmp = state_path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(fresh, f, ensure_ascii=False)
+        os.replace(tmp, state_path)   # atomic, same as sentinel save_state
+    except Exception as e:
+        fail(f"review done but queue-clear failed (entries will re-review): "
+             f"{type(e).__name__}")
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

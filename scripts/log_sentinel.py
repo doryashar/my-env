@@ -47,6 +47,17 @@ SCOPED_MINOR_IGNORE = {
         r"|storage\.ensure_bucket_failed", re.I),
 }
 
+# assi-box tool-error routing (owner decision 2026-12): the LLM agent inside
+# assi-box fails its OWN exploratory shell/python commands ~2-5/day and always
+# self-recovers — those lines (which embed Tracebacks) must NOT alert. They are
+# aggregated into state['agent_review_queue'] and reviewed periodically by
+# agent_log_reviewer.py (LLM verdict; prints only real issues). OTHER
+# containers' Tracebacks keep full crit behavior, and an assi-box Traceback NOT
+# inside a tool_executor warning keeps normal crit behavior too.
+AGENT_ERR_RE = re.compile(r"agent\.tool_executor.*returned error", re.I)
+AGENT_QUEUE_CAP = 200
+AGENT_FLOOD_THRESHOLD = 40   # >this many arrivals in 1h (or queue at cap) = flood crit
+
 JOURNAL_UNITS = ["newsfeeder.service", "docker.service", "ssh.service"]
 
 
@@ -106,7 +117,116 @@ class Sentinel:
             self.crit_out.extend(pc)
             self.st["pending_crit"] = []
         self.src_crit_budget = {}  # per-source crit cap against dedup-bypass spam
+        self.agent_q = list(self.st.get("agent_review_queue") or [])  # assi-box tool errors (in-memory VIEW)
+        self.pending_agent_adds = []  # new queue entries this tick — merged into the DISK queue at save
         self.digest_accum = self.st.setdefault("digest", {})  # minor sigs pending digest
+
+    # --- assi-box agent tool-error queue (never alerts directly — see AGENT_ERR_RE)
+    def queue_agent_error(self, line):
+        # head+tail cap: a bare [:300] prefix cap merges two DIFFERENT errors
+        # sharing a long prefix AND cuts off the exception text at the END of
+        # the line — keep head + tail instead (total still <= 300 chars). The
+        # capped line stays the dedup key.
+        ln = line.strip()
+        if len(ln) > 300:
+            ln = ln[:200] + " ... " + ln[-90:]
+        # arrivals: EVERY call counts (dedup hit or new) — a stuck loop repeats
+        # one identical line, so queue ENTRIES stay flat while arrivals explode.
+        arr = self.st.setdefault("agent_arrivals", [])
+        arr.append(now())
+        self.st["agent_arrivals"] = [t for t in arr if t > now() - 3600]  # trailing hour only
+        for e in self.agent_q:      # repeat inside the log window: keep first-seen ts
+            if e.get("line") == ln:
+                e["count"] = e.get("count", 1) + 1   # recurrence — the reviewer sees it
+                e["last_ts"] = now()                 # most recent occurrence
+                return
+        entry = {"ts": now(), "src": "assi-box", "line": ln, "count": 1}
+        self.pending_agent_adds.append(entry)
+        self.agent_q.append(entry)   # in-memory view only — same-tick dedup hits see it
+
+    def _save_state(self):
+        # agent_review_queue is DISK-WINS: agent_log_reviewer.py clears the
+        # queue on disk mid-tick; writing our stale in-memory copy back would
+        # resurrect cleared entries (queue never drains -> false flood crit
+        # hourly). Every save reloads the DISK queue and merges only this
+        # tick's pending additions (dedup by ts+line, cap drop-oldest).
+        try:
+            disk = load_state()
+        except Exception as ex:
+            # never silently drop prior entries on a read/parse error — fall
+            # back to the in-memory queue + pending adds and say so once
+            print(f"[log_sentinel] _save_state: state read failed ({ex!r}); "
+                  f"falling back to in-memory agent queue", file=sys.stderr)
+            disk = {"agent_review_queue": list(self.agent_q)}
+        merged = list(disk.get("agent_review_queue") or [])
+        # carry this tick's recurrence bumps (count/last_ts from dedup hits in
+        # queue_agent_error) into the disk entries — the disk-wins rebuild
+        # alone would reset every count to 1 and the reviewer would see
+        # count=1 forever
+        try:
+            inmem = {(e.get("ts"), e.get("line")): e for e in self.agent_q}
+            for e in merged:
+                k = (e.get("ts"), e.get("line"))
+                m = inmem.get(k)
+                if m and (m.get("count", 1) > e.get("count", 1)
+                          or (m.get("last_ts") or 0) > (e.get("last_ts") or 0)):
+                    e["count"] = max(e.get("count", 1), m.get("count", 1))
+                    e["last_ts"] = max(e.get("last_ts") or 0, m.get("last_ts") or 0)
+            seen = {(e.get("ts"), e.get("line")) for e in merged}
+            for e in self.pending_agent_adds:
+                k = (e.get("ts"), e.get("line"))
+                if k not in seen:
+                    merged.append(e)
+                    seen.add(k)
+        except Exception as ex:
+            # malformed disk queue must never break the crit path after
+            # crit_out.append (pending_crit invariant) — fall back to
+            # in-memory queue + pending adds
+            print(f"[log_sentinel] _save_state: agent queue merge failed ({ex!r}); "
+                  f"falling back to in-memory agent queue", file=sys.stderr)
+            merged = list(self.agent_q) + [e for e in self.pending_agent_adds
+                                           if (e.get("ts"), e.get("line")) not in
+                                           {(x.get("ts"), x.get("line")) for x in self.agent_q}]
+        if len(merged) > AGENT_QUEUE_CAP:
+            del merged[:len(merged) - AGENT_QUEUE_CAP]   # drop oldest
+        self.st["agent_review_queue"] = merged
+        self.agent_q = merged
+        self.pending_agent_adds = []   # persisted — don't re-add on the next save
+        save_state(self.st)
+
+    def agent_flood_valve(self):
+        # silent-outage valve: if assi-box degrades (every tool call failing),
+        # the queue fills silently and entries evict past the cap with NO alert
+        # for up to an hour of ticks. A flood must surface as a crit — through
+        # the normal record() path (budget/dedup/pending_crit all apply), at
+        # most once per hour (latch) so a sustained flood doesn't spam.
+        # Counts ARRIVALS (every queue_agent_error call), not queue entries: a
+        # stuck loop repeating one identical line only ever makes ONE entry.
+        cutoff = now() - 3600
+        arrivals = sum(1 for t in self.st.get("agent_arrivals", []) if t > cutoff)
+        # cap check reads the DISK queue length: a reviewer clear after the
+        # baseline save leaves a stale full in-memory view that would fire a
+        # spurious cap crit
+        try:
+            disk_qlen = len(load_state().get("agent_review_queue") or [])
+        except Exception:
+            disk_qlen = len(self.agent_q)   # read failed — in-memory is the best estimate
+        distinct = sum(1 for e in self.agent_q if e.get("ts", 0) > cutoff)
+        if arrivals <= AGENT_FLOOD_THRESHOLD and disk_qlen < AGENT_QUEUE_CAP:
+            return
+        latch = self.st.get("agent_flood_crit_at") or 0
+        if now() - latch < 3600:
+            return
+        n_out = len(self.crit_out)
+        self.record("docker:assi-box", "crit",
+                    f"assi-box agent error flood: {arrivals} arrivals/{distinct} distinct "
+                    f"in the last hour (queue {disk_qlen}/{AGENT_QUEUE_CAP}) "
+                    f"— agent may be stuck/degraded")
+        # latch only if the crit was actually EMITTED (crit_out grew): if
+        # record() suppressed it (dedup cooldown, crit budget, first-run
+        # seed), re-try next tick instead of latching the valve silent 1h
+        if len(self.crit_out) > n_out:
+            self.st["agent_flood_crit_at"] = now()
 
     # --- dedup decision. CRIT: cooldown + escalation -> immediate print.
     #     MINOR: never printed, always accumulated for the digest.
@@ -158,7 +278,7 @@ class Sentinel:
             e["alerted_at_count"] = e["count"]
             self.crit_out.append(out)
             self.st["pending_crit"] = list(self.crit_out)   # a kill after this must not lose it
-            save_state(self.st)
+            self._save_state()
         elif self.first_run:
             e["last_alert"] = now()              # seed quietly
             e["alerted_at_count"] = e["count"]
@@ -202,7 +322,7 @@ class Sentinel:
                                 f"container {name} is no longer running (exited, no restart policy)")
             self.st["last_running"] = list(cur)
             self.st["pending_crit"] = list(self.crit_out)   # survive mid-sweep kill
-            save_state(self.st)   # persist baseline BEFORE the slow log sweep (timeout-safe)
+            self._save_state()   # persist baseline BEFORE the slow log sweep (timeout-safe)
             t0 = now()
             timeouts = 0
             tmo = 25
@@ -269,6 +389,9 @@ class Sentinel:
                     if matched >= MAX_LINES_PER_SRC:
                         break
                     sev = classify(ln)
+                    if name == "assi-box" and AGENT_ERR_RE.search(ln):
+                        self.queue_agent_error(ln)   # agent self-friction -> review queue, not alert
+                        continue
                     if sev == "minor" and name in SCOPED_MINOR_IGNORE \
                             and SCOPED_MINOR_IGNORE[name].search(ln):
                         continue   # Dor-approved per-container noise decision
@@ -354,6 +477,7 @@ class Sentinel:
         self.check_docker()
         self.check_crons()
         self.check_journal()
+        self.agent_flood_valve()   # per-tick flood check (latch limits it to 1 crit/hour)
         st = self.st
         if self.fails == self.total and self.total > 0:
             st["consec_fails"] = st.get("consec_fails", 0) + 1
@@ -378,7 +502,7 @@ class Sentinel:
             print(msg)
         self.st["pending_crit"] = []   # delivered — don't re-emit next tick
         st["initialized"] = True
-        save_state(st)
+        self._save_state()
 
     def run_digest(self):
         # prune stale sigs weekly-ish (keeps state file from growing forever)
@@ -395,7 +519,7 @@ class Sentinel:
             print("log-sentinel דוח יומי 🔎\n\n" + shown)
             self.st["digest"] = {}
         self.st["last_digest"] = now()
-        save_state(self.st)
+        self._save_state()
 
 
 if __name__ == "__main__":

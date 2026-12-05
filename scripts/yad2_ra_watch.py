@@ -185,9 +185,16 @@ async def scrape():
             subprocess.run(["pkill", "-f", "chromium.*yad2-ra-watch"], check=False)
         except OSError:
             pass
-        # no driver pkill: the driver is our child — our exit closes its stdio
-        # and it self-terminates (an unscoped driver pattern would hit other
-        # concurrent patchright users on this host)
+        # SIGKILL our own driver child (parent-PID scoped, so other concurrent
+        # patchright users are untouched): our os._exit closes its stdio and
+        # the node driver then dies writing to the closed pipe -> EPIPE stack
+        # trace in the cron output (seen 2026-12-05). Killing it first, hard,
+        # removes the chance to scream.
+        try:
+            subprocess.run(["pkill", "-9", "-P", str(os.getpid()), "-f", "driver"],
+                           check=False)
+        except OSError:
+            pass
     return out, partial
 
 
@@ -270,9 +277,12 @@ async def fetch_snapshots(lids):
             subprocess.run(["pkill", "-f", "chromium.*yad2-ra-watch"], check=False)
         except OSError:
             pass
-        # no driver pkill: the driver is our child — our exit closes its stdio
-        # and it self-terminates (an unscoped driver pattern would hit other
-        # concurrent patchright users on this host)
+        # same driver SIGKILL as in scrape()'s finally (EPIPE trace, 2026-12-05)
+        try:
+            subprocess.run(["pkill", "-9", "-P", str(os.getpid()), "-f", "driver"],
+                           check=False)
+        except OSError:
+            pass
     return snaps
 
 

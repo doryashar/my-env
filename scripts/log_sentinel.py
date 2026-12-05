@@ -44,8 +44,21 @@ SCOPED_MINOR_IGNORE = {
         r"relation \"core_[a-z_]+\" does not exist"          # queried pre-migration
         r"|current transaction is aborted"                    # cascade of the above
         r"|database \"(test_)?gate\" already exists"           # pipeline create/drop cycle
-        r"|storage\.ensure_bucket_failed", re.I),
+        r"|storage\.ensure_bucket_failed", re.I),  # via storage.ensure_bucket_failed (dotted)
 }
+
+# review-pg statement-echo drop (2026-12-05): postgres (log_min_error_statement=error)
+# echoes every failed statement, and the app's request_logging INSERT into
+# core_system_log_systemlog fails on the test DB (pre-migration). The ERROR line is
+# already minor-suppressed above, but its STATEMENT: echo contains the literal word
+# "traceback" as a COLUMN NAME -> CRIT_RE matched -> 443 false crits in one sweep.
+# Drop that echo pre-classify, scoped to THIS container AND this exact table only —
+# never a real Traceback, and any other container logging the same text still crits.
+REVIEW_PG_STMT_ECHO_RE = re.compile(r'STATEMENT:\s+INSERT INTO "core_system_log_systemlog"')
+
+
+def is_review_pg_stmt_echo(name, line):
+    return name == "ailaw-review-pg" and bool(REVIEW_PG_STMT_ECHO_RE.search(line))
 
 # assi-box tool-error routing (owner decision 2026-12): the LLM agent inside
 # assi-box fails its OWN exploratory shell/python commands ~2-5/day and always
@@ -375,6 +388,8 @@ class Sentinel:
                     if e.stdout or e.stderr:
                         for ln in ((e.stdout or b"") + (e.stderr or b"")).decode(
                                 "utf-8", errors="replace").splitlines()[-MAX_LINES_PER_SRC:]:
+                            if is_review_pg_stmt_echo(name, ln):
+                                continue   # same scoped echo drop as the main sweep path
                             sev = classify(ln)
                             if sev:
                                 self.record(f"docker:{name}", sev, ln)
@@ -388,6 +403,8 @@ class Sentinel:
                 for ln in reversed(lines):   # newest FIRST: a flood can't push crits out of the cap
                     if matched >= MAX_LINES_PER_SRC:
                         break
+                    if is_review_pg_stmt_echo(name, ln):
+                        continue   # column-name "traceback" in a stmt echo, not a real Traceback
                     sev = classify(ln)
                     if name == "assi-box" and AGENT_ERR_RE.search(ln):
                         self.queue_agent_error(ln)   # agent self-friction -> review queue, not alert

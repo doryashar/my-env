@@ -33,6 +33,7 @@ Exit 0 on solve attempt (ok may be false), 2 on usage/config error.
 
 import argparse
 import base64
+import http.client
 import json
 import os
 import subprocess
@@ -95,7 +96,10 @@ def solve_openai(image_path, prompt, api_base, model, api_key, timeout=60,
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+    except (OSError, http.client.IncompleteRead, json.JSONDecodeError) as e:
+        # OSError covers URLError, socket timeouts and mid-read resets
+        # (ConnectionResetError/RemoteDisconnected); IncompleteRead is an
+        # http.client.HTTPException, NOT an OSError — needed separately
         return {"answer": "", "backend": "openai", "ok": False,
                 "latency_ms": int((time.monotonic() - t0) * 1000),
                 "raw": "request failed: %r" % (e,)}
@@ -105,6 +109,10 @@ def solve_openai(image_path, prompt, api_base, model, api_key, timeout=60,
     except (KeyError, IndexError, TypeError):
         return {"answer": "", "backend": "openai", "ok": False,
                 "latency_ms": latency, "raw": json.dumps(body)[:500]}
+    if not isinstance(raw, str):
+        # some proxies return typed part lists instead of a string
+        return {"answer": "", "backend": "openai", "ok": False,
+                "latency_ms": latency, "raw": json.dumps(raw)[:500]}
     return {"answer": _clean(raw), "backend": "openai", "ok": True,
             "latency_ms": latency, "raw": raw}
 
@@ -145,7 +153,9 @@ def _clean(text):
     """Strip markdown fences/quotes/preamble a chatty VLM might add."""
     t = text.strip()
     if t.startswith("```"):
-        t = t.strip("`").lstrip("json").strip()
+        # strip a literal "json" PREFIX — lstrip("json") strips the CHARSET
+        # {j,o,s,n} and mangles fenced answers like "```output 42" -> "utput 42"
+        t = t.strip("`").removeprefix("json").strip()
     t = t.strip().strip('"').strip("'").strip()
     # keep only the final short line; captchas are single-token answers
     lines = [l.strip() for l in t.splitlines() if l.strip()]

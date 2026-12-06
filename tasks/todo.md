@@ -420,3 +420,44 @@ Review found 3 critical + 1 cosmetic-but-certain issue. Plan (TDD):
   audit-file root:root mv -> cat; hermes-db-maintenance systemd unit missing
   from repo; yad2 price type guard; fsrv.py query parsing; bench_power_ab
   trap EXIT restore.
+
+## Follow-up mitigations round 2 (2026-12-06, user-approved)
+
+- [x] E. fsrv.py: parse_qs for ?name=, 400 on empty/missing name, GET
+      strips query (?dl=1 must not 404), uploads via mkstemp+os.replace
+      (concurrent same-name POSTs no longer interleave). Test: real server
+      on ephemeral port, hermetic FSRV/UP override (tests/fsrv_test.py)
+- [x] F. bench_power_ab.sh: trap EXIT restores 450W; BENCH/MODEL/OUT
+      env-overridable for tests. Test: fake nvidia-smi/llama-bench on
+      PATH, SIGTERM mid-575W, assert last flip is 450 (tests/gpu_box_test.sh)
+- [x] G. assi-box-maintenance.service: audit trim mv -> cat "$F.tmp" > "$F"
+      (root-owned inode no longer replaces container-user file).
+      Test: structural assertions (tests/assi_sandbox_test.sh)
+- [x] H. yad2_ra_watch: extract parse_listing(m, section) (behavior-
+      identical) + price int coercion like rooms/sqm (string price must
+      not kill the report loop). Test: tests/yad2_watch_test.py
+- [x] I. captcha_solver openai: except tuple OSError + http.client.
+      IncompleteRead; non-string content -> ok:false contract;
+      _clean lstrip("json") -> removeprefix("json").
+      Tests: C3-C6 in tests/captcha_solver_test.py
+- [x] Verify: all suites green via runner, py_compile, bash -n
+
+### Review Notes (round 2, 2026-12-06)
+
+- TDD red-green per fix: E (fsrv) — baseline E1 exposed an EXTRA bug the
+  review missed: do_POST read to EOF, deadlocking ordinary HTTP clients
+  (they hold the connection open awaiting the response); now honors
+  Content-Length, keeps an EOF fallback for half-closing raw clients.
+  F (bench) — first F2 "pass" was vacuous (script unconditionally
+  re-assigned BENCH/MODEL/OUT, so the fake bench never ran and the kill
+  landed after completion); strict F0 precondition made the trap RED real.
+- H (yad2): patchright import moved INSIDE scrape() (lazy) — the module
+  must be importable without it for tests; identical runtime behavior on
+  the cron host. parse_listing extraction pinned by Y4 (legacy shape).
+- Contract decisions: fsrv explicit-empty ?name= -> 400 (client error),
+  unknown params -> default upload.bin (lenient, no mangling); yad2 float
+  price truncates to int like squareMeter (pinned Y2b).
+- Suites added to runner: yad2_watch, fsrv, assi_sandbox, gpu_box.
+- Verified: all 6 suites (log_sentinel, captcha_solver, yad2_watch, fsrv,
+  assi_sandbox, gpu_box) Failed: 0 via runner --only; py_compile +
+  bash -n clean.

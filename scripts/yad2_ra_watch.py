@@ -7,7 +7,6 @@ First run seeds the state silently. 3+ consecutive empty scrapes -> one-time ala
 State: ~/.hermes/cron/yad2-ra-watch-state.json  (seen + archive of removed listings)
 """
 import asyncio, json, os, re, subprocess, sys, time
-from patchright.async_api import async_playwright
 
 STATE_FILE = os.path.expanduser("~/.hermes/cron/yad2-ra-watch-state.json")
 FORSALE_MAX = 12_000_000   # report new buys at/under this
@@ -69,6 +68,54 @@ def norm_street(s):
     return re.sub(r"[\s,.\-]+", "", s)
 
 
+def parse_listing(m, section):
+    """One __NEXT_DATA__ feed item -> listing dict, or None when filtered.
+
+    Pure (no browser, no state) so tests/yad2_watch_test.py can drive it.
+    Every numeric field is type-guarded here — price included: Yad2's
+    auxiliary feeds have served string prices, and one non-int price used to
+    raise TypeError mid-report-loop, killing the run BEFORE save_state so
+    every later run repeated the crash. Downstream code assumes
+    int-or-None for price and float/int-or-None for rooms/sqm."""
+    tok = m.get("token")
+    if not tok:
+        return None
+    addr = m.get("address", {}) or {}
+    nb = (addr.get("neighborhood") or {}).get("id")
+    if nb not in (197, "197"):
+        return None
+    det = m.get("additionalDetails", {}) or {}
+    prop = ((det.get("property") or {}).get("text")) or ""
+    if not any(t in prop for t in KEEP_TYPES):
+        return None
+    try:
+        rnum_v = float(det["roomsCount"]) if det.get("roomsCount") is not None else None
+    except (TypeError, ValueError):
+        rnum_v = None
+    try:
+        sqm_v = int(det["squareMeter"]) if det.get("squareMeter") is not None else None
+    except (TypeError, ValueError):
+        sqm_v = None
+    try:
+        price_v = int(m["price"]) if m.get("price") is not None else None
+    except (TypeError, ValueError):
+        price_v = None   # garbage price -> "no price stated", never a crash
+    street = ((addr.get("street") or {}).get("text")) or ""
+    hnum = (addr.get("house") or {}).get("number")
+    cust = m.get("customer", {}) or {}
+    return {
+        "price": price_v,
+        "street": (street + (f" {hnum}" if hnum else "")).strip() or None,
+        "ptype": prop,
+        "rooms": f"{det.get('roomsCount')} חדרים" if det.get("roomsCount") else "",
+        "rnum": rnum_v,
+        "sqm": sqm_v,
+        "agency": cust.get("agencyName") or m.get("adType") or "",
+        "url": f"https://www.yad2.co.il/realestate/item/tel-aviv-area/{tok}",
+        "section": section,
+    }
+
+
 def fingerprint(section, street, rnum, sqm):
     """stable identity for the same physical listing across listing IDs.
     Generic street text (just 'רמת אביב') is NOT identity — rooms+sqm alone would
@@ -89,6 +136,9 @@ async def scrape():
     exhaustion return (partial feed, partial=True). main() then forces the
     degraded guard (freeze misses, no peak re-baseline — GLM 5.4: a partial
     feed must never erode the guard or punish absent listings)."""
+    # lazy import: the interpreter that runs the watch has patchright; the
+    # pure helpers above (parse_listing etc.) must stay importable without it
+    from patchright.async_api import async_playwright
     out = {}
     partial = False
     feed_arrays = ("yad2", "platinum", "kingOfTheHar", "trio", "booster",
@@ -139,36 +189,10 @@ async def scrape():
                             tok = m.get("token")
                             if not tok or str(tok) in out:
                                 continue
-                            addr = m.get("address", {}) or {}
-                            nb = (addr.get("neighborhood") or {}).get("id")
-                            if nb not in (197, "197"):
+                            d = parse_listing(m, section)
+                            if d is None:
                                 continue
-                            det = m.get("additionalDetails", {}) or {}
-                            prop = ((det.get("property") or {}).get("text")) or ""
-                            if not any(t in prop for t in KEEP_TYPES):
-                                continue
-                            try:
-                                rnum_v = float(det["roomsCount"]) if det.get("roomsCount") is not None else None
-                            except (TypeError, ValueError):
-                                rnum_v = None
-                            try:
-                                sqm_v = int(det["squareMeter"]) if det.get("squareMeter") is not None else None
-                            except (TypeError, ValueError):
-                                sqm_v = None
-                            street = ((addr.get("street") or {}).get("text")) or ""
-                            hnum = (addr.get("house") or {}).get("number")
-                            cust = m.get("customer", {}) or {}
-                            out[str(tok)] = {
-                                "price": m.get("price"),
-                                "street": (street + (f" {hnum}" if hnum else "")).strip() or None,
-                                "ptype": prop,
-                                "rooms": f"{det.get('roomsCount')} חדרים" if det.get("roomsCount") else "",
-                                "rnum": rnum_v,
-                                "sqm": sqm_v,
-                                "agency": cust.get("agencyName") or m.get("adType") or "",
-                                "url": f"https://www.yad2.co.il/realestate/item/tel-aviv-area/{tok}",
-                                "section": section,
-                            }
+                            out[str(tok)] = d
                             added += 1
                     print(f"{section} p{page}: +{added} (total_pages={total_pages})", file=sys.stderr)
                     page += 1

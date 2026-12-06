@@ -4,6 +4,10 @@ Description=assi-box daily maintenance — prune container sessions + cap cron u
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/docker exec assi-box hermes sessions prune --older-than 10d
-# keep only the most recent 2000 lines of the cron usage audit
-ExecStart=/bin/sh -c 'F=/srv/assi/hermes-home/cron/usage_audit.jsonl; if [ -f "$F" ] && [ "$(wc -l < "$F")" -gt 2000 ]; then tail -n 2000 "$F" > "$F.tmp" && mv "$F.tmp" "$F"; fi'
+# keep only the most recent 2000 lines of the cron usage audit.
+# Rewrite IN PLACE (cat tmp > F, then unlink the tmp): a root-run `mv` would
+# replace the inode with a root:root 0644 file and break the container-user
+# (10002) gateway's appends after the first trim (EACCES / writes into the
+# unlinked old inode).
+ExecStart=/bin/sh -c 'F=/srv/assi/hermes-home/cron/usage_audit.jsonl; if [ -f "$F" ] && [ "$(wc -l < "$F")" -gt 2000 ]; then tail -n 2000 "$F" > "$F.tmp" && cat "$F.tmp" > "$F" && rm -f "$F.tmp"; fi'
 ExecStartPost=/usr/bin/docker exec assi-box hermes sessions stats

@@ -139,8 +139,8 @@ fi
 
 for sub in "${pair_list[@]}"; do
     case "$sub" in
-        'System Volume Information'|'$RECYCLE.BIN'|"F:\$RECYCLE.BIN"|"lost+found"|".Trash-"*|".fseventsd"*|".Spotlight-V100"*)
-            echo "$(date -Is) pair[$sub] skipped (system directory)" >> "$LOG"
+        'System Volume Information'|'$RECYCLE.BIN'|"F:\$RECYCLE.BIN"|"lost+found"|".Trash-"*|".fseventsd"*|".Spotlight-V100"*|"crops"|"crops.corrupt"*)
+            echo "$(date -Is) pair[$sub] skipped (system dir or corrupt-ntfs quarantine; authoritative content at ~/storagebox-catalog/crops, box copy via standalone rclone copy)" >> "$LOG"
             continue
             ;;
     esac

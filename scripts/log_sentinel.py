@@ -60,6 +60,100 @@ REVIEW_PG_STMT_ECHO_RE = re.compile(r'STATEMENT:\s+INSERT INTO "core_system_log_
 def is_review_pg_stmt_echo(name, line):
     return name == "ailaw-review-pg" and bool(REVIEW_PG_STMT_ECHO_RE.search(line))
 
+# --- staging nightly-window fixture noise (2026-12-06 digest review) ---
+# The nightly AiLaw test suite runs ~00:55-01:30 UTC against
+# docker:ailaw-staging-postgres-1 and floods the DIGEST with Django fixture
+# error signatures ("current transaction is aborted" x82, duplicate key
+# core_tenants_tenant_schema_name_key x65, "deadlock detected" x4 on
+# 2026-12-06). Mechanism CHOSEN (mirrors the review-pg SCOPED_MINOR_IGNORE
+# precedent, deliberately): run_digest() prints the top-15 accumulated minor
+# signatures sorted by count and has NO per-container quota, so merely
+# "counting as minor" would still rank these signatures #1-#3 and evict real
+# ones into the (+N more) bucket. They must therefore NOT accumulate at all
+# inside the window — the same drop style as review-pg. WINDOW-SCOPED, not
+# container-wide: outside 00:50-01:35 UTC the same patterns keep FULL normal
+# behavior (crit still crits). The window is judged on the sweep's sample
+# time (now) — matching the 16m logs window; a sweep straddling the window
+# edge may suppress partially, acceptable for fixture noise. Because the
+# sweep applies this only when classify() already said "minor", a fixture
+# line embedding a real Traceback still crits even inside the window
+# (CRIT-first intact), and other containers are never touched.
+STAGING_NIGHTLY_CONTAINER = "ailaw-staging-postgres-1"
+STAGING_NIGHTLY_IGNORE_RE = re.compile(
+    r"current transaction is aborted"                          # fixture error cascade
+    r"|duplicate key .*core_tenants_tenant_schema_name_key"    # fixture unique violation
+    r"|\bdeadlock detected\b", re.I)
+STAGING_WINDOW_START_MIN = 50   # 00:50 UTC
+STAGING_WINDOW_END_MIN = 95     # 01:35 UTC
+
+
+def in_staging_nightly_window(ts=None):
+    t = time.gmtime(now() if ts is None else ts)
+    m = t.tm_hour * 60 + t.tm_min
+    return STAGING_WINDOW_START_MIN <= m <= STAGING_WINDOW_END_MIN
+
+
+def is_staging_nightly_noise(name, line, ts=None):
+    return (name == STAGING_NIGHTLY_CONTAINER
+            and in_staging_nightly_window(ts)
+            and bool(STAGING_NIGHTLY_IGNORE_RE.search(line)))
+
+
+# --- pg statement-echo CONTINUATION fold (2026-12-06 digest review) ---
+# The guard above drops the STATEMENT: prefix line, but postgres emits a
+# multi-line statement as ONE log frame: embedded newlines surface as raw
+# continuation lines (e.g. the app's message-field text
+# 'raise ValueError("invalid page range [1, 99]...")' inside the INSERT),
+# which classify as minor and pollute the digest (+20 more bucket).
+# Mechanism CHOSEN — stateful fold around the dropped echo, NOT the tight
+# stateless-regex alternative (drop r'raise ValueError\(' /
+# r'RETURNING "core_system_log_systemlog"' on the two pg containers): the
+# tight alternative would ALSO swallow a REAL app traceback's own
+# 'raise ValueError(...)' body line on these containers, and a real
+# traceback not inside a postgres echo must keep critting via its header.
+# The fold marks only lines ADJACENT to a dropped STATEMENT echo:
+#   forward  — raw continuation lines of the same multi-line statement,
+#              until the next timestamp-prefixed postgres entry (capped);
+#   backward — the DETAIL/HINT/CONTEXT/QUERY detail lines of the same error
+#              event (they precede STATEMENT chronologically; the ERROR line
+#              itself stops the walk and keeps its own classification).
+# A traceback with no dropped echo before it is never marked, so an app
+# traceback still crits. The set is rebuilt per container sweep (reset per
+# container by construction). Both pg containers are listed so the fold
+# machinery covers ailaw-review-pg AND ailaw-staging-postgres-1; the
+# TRIGGER (a dropped STATEMENT prefix line) stays review-pg-scoped per the
+# 2026-12-05 precedent — staging's in-window fixture noise is handled by
+# the window rule above, and outside the window staging keeps full normal
+# behavior.
+PG_STMT_FOLD_CONTAINERS = {"ailaw-review-pg", "ailaw-staging-postgres-1"}
+PG_NEW_ENTRY_RE = re.compile(r"^\d{4}-\d{2}-\d{2} [\d:.]+")   # next log entry's prefix
+PG_DETAIL_LINE_RE = re.compile(r"\b(DETAIL|HINT|CONTEXT|QUERY):\s")
+STMT_FOLD_BACK_CAP = 20    # DETAIL/HINT/CONTEXT block of a single error event
+STMT_FOLD_FWD_CAP = 200    # multi-line statement continuation cap
+
+
+def pg_stmt_fold_indices(name, lines):
+    """Indices of lines belonging to a dropped STATEMENT echo — empty unless
+    the echo guard actually dropped a prefix line for this container."""
+    drop = set()
+    if name not in PG_STMT_FOLD_CONTAINERS:
+        return drop
+    for i, ln in enumerate(lines):
+        if not is_review_pg_stmt_echo(name, ln):
+            continue
+        drop.add(i)
+        j = i + 1   # forward: raw continuation lines of the multi-line statement
+        while j < len(lines) and j - i <= STMT_FOLD_FWD_CAP \
+                and not PG_NEW_ENTRY_RE.match(lines[j]):
+            drop.add(j)
+            j += 1
+        j = i - 1   # backward: DETAIL/HINT/CONTEXT lines of the same error event
+        while j >= 0 and i - j <= STMT_FOLD_BACK_CAP \
+                and PG_DETAIL_LINE_RE.search(lines[j]):
+            drop.add(j)
+            j -= 1
+    return drop
+
 # assi-box tool-error routing (owner decision 2026-12): the LLM agent inside
 # assi-box fails its OWN exploratory shell/python commands ~2-5/day and always
 # self-recovers — those lines (which embed Tracebacks) must NOT alert. They are
@@ -399,10 +493,13 @@ class Sentinel:
                                 f"docker logs failed on {name}: {type(e2).__name__}")
                     continue
                 lines = (lg.stdout + lg.stderr).splitlines()
+                fold = pg_stmt_fold_indices(name, lines)   # empty unless a stmt echo was dropped
                 matched = 0
-                for ln in reversed(lines):   # newest FIRST: a flood can't push crits out of the cap
+                for k, ln in enumerate(reversed(lines)):   # newest FIRST: a flood can't push crits out of the cap
                     if matched >= MAX_LINES_PER_SRC:
                         break
+                    if (len(lines) - 1 - k) in fold:
+                        continue   # belongs to an already-dropped statement echo (continuation fold)
                     if is_review_pg_stmt_echo(name, ln):
                         continue   # column-name "traceback" in a stmt echo, not a real Traceback
                     sev = classify(ln)
@@ -412,6 +509,8 @@ class Sentinel:
                     if sev == "minor" and name in SCOPED_MINOR_IGNORE \
                             and SCOPED_MINOR_IGNORE[name].search(ln):
                         continue   # Dor-approved per-container noise decision
+                    if sev == "minor" and is_staging_nightly_noise(name, ln):
+                        continue   # nightly-suite fixture noise, 00:50-01:35 UTC window only
                     if sev:
                         self.record(f"docker:{name}", sev, ln)
                         matched += 1

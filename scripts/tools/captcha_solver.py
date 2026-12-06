@@ -6,7 +6,8 @@ Backends:
           gpu-box llama-swap at http://10.147.17.2:5170/v1).
   manual  Print the image path + prompt, read the answer from stdin
           (lets a human or the agent's own vision close the loop).
-  cmd     Run a shell command template; {image} is substituted; stdout
+  cmd     Run a shell command template; {image} is replaced by the image
+          path as ONE quoted shell word (do not quote it yourself); stdout
           (last non-empty line) is the answer.
 
 Usage:
@@ -14,10 +15,11 @@ Usage:
   echo answer | captcha_solver.py manual <image>
   captcha_solver.py cmd --template 'my solver {image}' <image>
 
-Config via env or flags (flags win):
+Config via env or flags (flags win), except the key:
   CAPTCHA_API_BASE   default http://10.147.17.2:5170
   CAPTCHA_MODEL      default qwen38-27b-q4   (vision-capable build needed)
-  CAPTCHA_API_KEY    default none
+  CAPTCHA_API_KEY    default none; environment only, so the key never shows
+                     up in the process list
 
 Path modes:
   upstream (default)  gpu-box llama-swap style: POST
@@ -36,11 +38,15 @@ import base64
 import http.client
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
 import urllib.request
 import urllib.error
+
+# environment only: a key given as a flag would be visible in the process list
+DEFAULT_API_KEY = os.environ.get("CAPTCHA_API_KEY", "")
 
 DEFAULT_BASE = os.environ.get("CAPTCHA_API_BASE",
                               "http://10.147.17.2:5170")
@@ -128,8 +134,9 @@ def solve_manual(image_path, prompt):
 
 
 def solve_cmd(image_path, prompt, template, timeout=120):
-    """Shell out: {image} in the template becomes the image path."""
-    cmd = template.replace("{image}", image_path)
+    """Shell out: {image} in the template becomes the image path, as one
+    quoted shell word, so a file name cannot add commands of its own."""
+    cmd = template.replace("{image}", shlex.quote(image_path))
     t0 = time.monotonic()
     try:
         r = subprocess.run(cmd, shell=True, capture_output=True, text=True,
@@ -170,7 +177,6 @@ def main():
     ap.add_argument("--prompt", default=DEFAULT_PROMPT)
     ap.add_argument("--api-base", default=DEFAULT_BASE)
     ap.add_argument("--model", default=DEFAULT_MODEL)
-    ap.add_argument("--api-key", default=os.environ.get("CAPTCHA_API_KEY", ""))
     ap.add_argument("--template", help="cmd backend: command containing {image}")
     a = ap.parse_args()
 
@@ -179,12 +185,12 @@ def main():
         sys.exit(2)
 
     if a.backend == "solve":
-        res = solve_openai(a.image, a.prompt, a.api_base, a.model, a.api_key)
+        res = solve_openai(a.image, a.prompt, a.api_base, a.model, DEFAULT_API_KEY)
         if not res.get("answer"):
             # empty read: retry once with a blunt fallback prompt
             fb = ("Read the distorted text or arithmetic in this image. "
                   "Reply with ONLY the answer characters or number.")
-            res2 = solve_openai(a.image, fb, a.api_base, a.model, a.api_key)
+            res2 = solve_openai(a.image, fb, a.api_base, a.model, DEFAULT_API_KEY)
             if res2.get("answer"):
                 res2["retry"] = True
                 res = res2

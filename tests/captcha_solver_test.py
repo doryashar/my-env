@@ -133,6 +133,31 @@ check("C6 string content still solves",
       f"(got {res6!r})")
 
 
+# C7 the image path is ONE shell word: a file name cannot add commands of its own
+import shutil, subprocess
+tmpdir7 = tempfile.mkdtemp(prefix="captcha-c7.")
+evil = os.path.join(tmpdir7, "a;touch PWNED.png")
+with open(evil, "w") as f:
+    f.write("AB12")
+cwd0 = os.getcwd()
+os.chdir(tmpdir7)  # a planted command would land here
+try:
+    res7 = cs.solve_cmd(evil, "prompt", "cat {image}")
+    planted = os.path.exists(os.path.join(tmpdir7, "PWNED.png"))
+finally:
+    os.chdir(cwd0)
+    shutil.rmtree(tmpdir7, ignore_errors=True)
+check("C7 command hidden in a file name does not run", not planted)
+check("C7 the path still reaches the solver as one word",
+      isinstance(res7, dict) and res7.get("answer") == "AB12" and res7.get("ok") is True,
+      f"(got {res7!r})")
+
+# C8 the key is never a command-line flag (it would show in the process list)
+out8 = subprocess.run([sys.executable, cs.__file__, "solve", IMG, "--api-key", "SECRET"],
+                      capture_output=True, text=True)
+check("C8 --api-key is refused (environment only)",
+      out8.returncode == 2 and "unrecognized" in out8.stderr, f"(rc={out8.returncode})")
+
 # --- summary ---
 print(f"\n{len(FAILS)} failure(s)" if FAILS else "\nAll checks passed")
 if FAILS:

@@ -152,6 +152,12 @@ def main():
     except Exception as e:
         fail(f"review done but queue-clear failed (entries will re-review): "
              f"{type(e).__name__}")
+    # reviewed: the payload holds raw error lines and is not kept. (A failed
+    # review keeps it: the alert names it for debugging.)
+    try:
+        os.remove(pjson)
+    except OSError:
+        pass
     sys.exit(0)
 
 

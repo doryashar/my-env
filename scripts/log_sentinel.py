@@ -9,10 +9,11 @@ Dedup: signature = sha1(source + normalized message). Same signature stays
 silent for COOLDOWN_H hours unless its count doubles (escalation line).
 First run seeds silently (records existing errors, alerts nothing).
 """
-import hashlib, json, os, re, subprocess, sys, time
+import fcntl, hashlib, json, os, re, subprocess, sys, time
 
 MODE = "digest" if sys.argv[1:2] == ["digest"] else "check"
-STATE_FILE = os.path.expanduser("~/.hermes/cron/log-sentinel-state.json")
+STATE_FILE = os.environ.get("LOG_SENTINEL_STATE") or \
+    os.path.expanduser("~/.hermes/cron/log-sentinel-state.json")
 COOLDOWN_H = 24
 WINDOW_MIN = 16            # logs window per tick (>= cadence 15)
 MAX_LINES_PER_SRC = 200    # blowup guard
@@ -659,6 +660,21 @@ class Sentinel:
         self._save_state()
 
 
+def hold_run_lock():
+    """One run at a time. Two overlapping runs (a slow tick, a manual run)
+    would each load the same state, and the last to save would undo the
+    other's cooldowns and pending crits. The lock is held until exit."""
+    lock = open(STATE_FILE + ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("log-sentinel: another run is still going — this one steps aside",
+              file=sys.stderr)
+        sys.exit(0)   # nothing on stdout: cron stays silent
+    return lock
+
+
 if __name__ == "__main__":
+    _run_lock = hold_run_lock()
     s = Sentinel()
     (s.run_digest if MODE == "digest" else s.run_check)()

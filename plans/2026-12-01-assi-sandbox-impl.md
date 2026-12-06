@@ -41,7 +41,7 @@ Assi's cron brain runs INSIDE the container; no docker-exec wrapper).
 │   └── assi_* state/briefs/settings, escalations.json  assi-agent-owned (agent workflow files)
 ├── email-agent/        # check_assi.py, check_dor.py (root ro) + assi-state.json, dor-state.json (agent rw)
 ├── himalaya/config.toml    assi account ONLY, root:root 0444, TOML literal strings
-│                          (password `zU@…L"82x` with literal double-quote handled; Peter/Gmail NEVER copied)
+│                          (the assi password has a literal double-quote, handled; Peter/Gmail NEVER copied)
 ├── google/token.json → symlink ../home/.hermes/google_token.json (real copy; refreshed in-container
 │                          by assi_tasks.py/google_api.py; host refresh cron keeps host copy fresh)
 ├── zai_key                 api_key from host config.yaml, root:assi-agent 0440
@@ -75,11 +75,11 @@ EBUSY "Device or resource busy") + 0640 10001:991. events.jsonl.1 also RO-bound 
   `id` → uid=10002 gid=991; himalaya `envelope list --account assi` → 3 real envelopes
   (Accepted/Declined: חנוכה, candle-lighting RSVP); `assi_rsvp.py status` → real tallies;
   `assi_describe_image.py media/…jpg "…"` → real z.ai vision answer (Hebrew flyer description);
-  `assi_transcript.py --chat 120363428439868535@g.us` → full telethon run → `NO_VOICE_RECENT`
+  `assi_transcript.py --chat <the group id>` → full telethon run → `NO_VOICE_RECENT`
   (connected, resolved thread, scanned topic); sqlite ro read of wa-store.db (WAL, live daemon) OK;
   agent tmp+rename in workdir OK.
 - (b) daemon: `CONNECTED — session live` in logs; agent-uid-written
-  `outbox/qa_sandbox_test.json` → `sent qa_sandbox_test.json -> 972548826569@s.whatsapp.net`;
+  `outbox/qa_sandbox_test.json` → `sent qa_sandbox_test.json -> <Dor's WhatsApp address>`;
   events flowing (RECEIPT/IN lines + events.jsonl growing, 8828 lines).
 - (c) watchdog cron run inside the container: `Execution: completed` (23:21:21, then 23:26:28 /
   23:36:47 all ok; chat_brief.md rewritten 23:26 by the watchdog). qa-loop ticks `ok` every minute.

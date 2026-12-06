@@ -6,6 +6,14 @@
 # (driver module can load late) and post-apply verification.
 set -euo pipefail
 LIMIT_W="${1:-450}"
+# The value is written into a unit that runs as root: a plain number only.
+case "$LIMIT_W" in
+  ''|*[!0-9]*) echo "usage: $0 [watts, 100-600]" >&2; exit 2 ;;
+esac
+if [ "$LIMIT_W" -lt 100 ] || [ "$LIMIT_W" -gt 600 ]; then
+  echo "power limit must be between 100 and 600 W, got $LIMIT_W" >&2
+  exit 2
+fi
 
 cat > /etc/systemd/system/rtx5090-power-limit.service <<UNIT
 [Unit]

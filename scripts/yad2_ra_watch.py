@@ -449,8 +449,6 @@ def main():
             del archive[k]
     st["archive"] = archive
     st["last_ok"] = time.time()
-    save_state(st)
-
     if reports:
         # snapshot reported listings (description/photos/contact/dates) + enrich reports
         try:
@@ -507,6 +505,12 @@ def main():
         for i, ch in enumerate(chunks):
             title = HEADER if i == 0 else f"{HEADER} (המשך {i+1}/{len(chunks)})"
             print(title + "\n\n" + ch)
+        # Delivered: only now are these listings "seen". A run killed before
+        # this point (the snapshot phase is the slow one) reports them again
+        # next time instead of never.
+        save_state(st)
+    else:
+        save_state(st)  # nothing to deliver: persist the state right away
 
 
 if __name__ == "__main__":

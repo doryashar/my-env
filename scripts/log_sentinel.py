@@ -171,11 +171,28 @@ JOURNAL_UNITS = ["newsfeeder.service", "docker.service", "ssh.service"]
 def now(): return time.time()
 
 
+def load_state_raw():
+    with open(STATE_FILE) as f:
+        return json.load(f)          # raises FileNotFoundError / JSONDecodeError
+
+
 def load_state():
     try:
-        with open(STATE_FILE) as f:
-            return json.load(f)
-    except Exception:
+        return load_state_raw()
+    except FileNotFoundError:
+        return {}                    # first run — no state yet, normal
+    except Exception as ex:
+        # corrupt/unreadable state: quarantine + say so ONCE. A silent {}
+        # here would invisibly wipe agent_review_queue, cooldowns and the
+        # wedge latch (and _save_state's "never silently drop" fallback is
+        # blind to reads that already failed at load time).
+        try:
+            os.replace(STATE_FILE, STATE_FILE + ".corrupt")
+        except OSError:
+            pass
+        print(f"[log_sentinel] load_state: state file unreadable ({ex!r}); "
+              f"quarantined to {STATE_FILE}.corrupt — starting fresh",
+              file=sys.stderr)
         return {}
 
 
@@ -258,7 +275,7 @@ class Sentinel:
         # hourly). Every save reloads the DISK queue and merges only this
         # tick's pending additions (dedup by ts+line, cap drop-oldest).
         try:
-            disk = load_state()
+            disk = load_state_raw()   # raising read — see the fallback below
         except Exception as ex:
             # never silently drop prior entries on a read/parse error — fall
             # back to the in-memory queue + pending adds and say so once
@@ -475,8 +492,12 @@ class Sentinel:
                         break
                     tmo = 8   # after the first hang: fail fast on subsequent containers
                     # one hung container must not abort the whole sweep
+                    # report the ACTUAL expired timeout for THIS container
+                    # (first hang is 25s; e.timeout carries it — tmo above is
+                    # already the fail-fast value for the NEXT container)
                     self.record(f"docker:{name}", "crit",
-                                f"docker logs hangs on container {name} (timed out {tmo}s even for --tail) — "
+                                f"docker logs hangs on container {name} (timed out "
+                                f"{getattr(e, 'timeout', tmo)}s even for --tail) — "
                                 f"container stdio wedged; restart usually fixes")
                     # salvage whatever output arrived before the kill
                     if e.stdout or e.stderr:

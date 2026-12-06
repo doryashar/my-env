@@ -119,12 +119,20 @@ def solve_manual(image_path, prompt):
             "ok": bool(answer), "latency_ms": 0, "raw": answer}
 
 
-def solve_cmd(image_path, prompt, template):
+def solve_cmd(image_path, prompt, template, timeout=120):
     """Shell out: {image} in the template becomes the image path."""
     cmd = template.replace("{image}", image_path)
     t0 = time.monotonic()
-    r = subprocess.run(cmd, shell=True, capture_output=True, text=True,
-                       timeout=120)
+    try:
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # contract: single JSON line with ok=false, exit 0 — a raw
+        # TimeoutExpired traceback here would break json.loads(stdout)
+        # callers and exit non-zero without any JSON
+        return {"answer": "", "backend": "cmd", "ok": False,
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "raw": "solver timed out after %ss" % timeout}
     out = [l.strip() for l in r.stdout.splitlines() if l.strip()]
     answer = out[-1] if out else ""
     return {"answer": _clean(answer), "backend": "cmd",

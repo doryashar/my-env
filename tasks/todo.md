@@ -371,3 +371,52 @@ Brief: `tmp/glm_stealth_task.md`. Deliverable: hardened
 - [x] Task 10: symlink, suite registration, docs
 - Plan: docs/superpowers/plans/2026-09-26-sysboard.md
 - Spec: docs/superpowers/specs/2026-09-26-sysboard-design.md
+
+## Pre-merge fixes from PR review (2026-12-06)
+
+Review found 3 critical + 1 cosmetic-but-certain issue. Plan (TDD):
+
+- [x] A. Move scripts/sentinel_unit_test.py -> tests/log_sentinel_test.py:
+      hermetic (fixture state, never touch live state), real failure
+      counter + exit 1, port T1-T8; bash wrapper; wire as `log_sentinel`
+      suite in tests/run_all_tests.sh (help, case, all, dispatch)
+- [x] B. log_sentinel: corrupt-state handling (review #1)
+      T9 quarantine: corrupt state file -> stderr warning + .corrupt backup
+      T10 fallback: state corrupt mid-tick -> _save_state keeps in-memory
+      queue + pending adds (fallback branch is dead code today)
+      Fix: load_state_raw() raising variant; load_state() quarantines;
+      _save_state reads via the raising variant
+- [x] C. captcha_solver solve_cmd: TimeoutExpired violates JSON contract
+      (review #3) -> test with timeout=1 template 'sleep 5' returns
+      {"ok": false, "error": timeout} JSON instead of raising; fix adds
+      try/except + timeout param (default 120 unchanged)
+- [x] D. log_sentinel check_docker: first-hang crit reports tmo=8
+      (review #5) -> report actual expired timeout from TimeoutExpired
+- [x] Verify: run log_sentinel + captcha suites, bash -n runner,
+      py_compile changed files
+
+### Review Notes (2026-12-06 pre-merge fixes)
+
+- TDD red-green for every fix: T9/T10 (quarantine + save fallback) failed
+  first, then passed; C2 (timeout contract) failed as TypeError/raise, then
+  passed; T11 (first-hang crit "timed out 8s" on a 25s timeout) failed, then
+  passed.
+- Fix B mechanics: load_state_raw() (raising) + load_state() quarantines
+  corrupt state to STATE_FILE.corrupt with a loud stderr line; _save_state
+  reads via the raising variant so its never-silently-drop fallback is live.
+- Fix C mechanics: solve_cmd gains timeout=120 param + TimeoutExpired ->
+  contract JSON (ok:false, raw "solver timed out after Ns").
+- Fix D mechanics: crit message uses TimeoutExpired.timeout (actual expired
+  value) instead of the already-reassigned fail-fast tmo.
+- Old scripts/sentinel_unit_test.py deleted (moved to tests/, made hermetic
+  + fail-able: fixture state file, failure counter, exit 1). Wired as
+  `log_sentinel` + `captcha_solver` suites in tests/run_all_tests.sh
+  (flags, case, all-list, dispatch, help).
+- Verified: bash tests/log_sentinel_test.sh (13 checks, exit 0);
+  bash tests/captcha_solver_test.sh (6 checks, exit 0); runner --only for
+  log_sentinel / captcha_solver / runner_wiring / dead_scripts_removed all
+  green; bash -n runner; py_compile all touched files.
+- Not done (below validation threshold, left as follow-ups): assi-box
+  audit-file root:root mv -> cat; hermes-db-maintenance systemd unit missing
+  from repo; yad2 price type guard; fsrv.py query parsing; bench_power_ab
+  trap EXIT restore.

@@ -222,6 +222,64 @@ def classify(line):
     return None
 
 
+# --- stale-window watermark (2026-12-06): counts/escalations must be driven by
+# NEW matches only. The sweep re-reads the same 16m window every 15m tick, so
+# every old line re-matched each tick and inflated the signature's cumulative
+# count until "escalate when count doubled" re-fired on old news (observed:
+# x3 burst -> 'x6 (escalating — count doubled)' hours later, zero new events).
+# Mechanism: the docker sweep runs `docker logs -t` and a per-source watermark
+# state['last_line_ts'][source] records the newest docker stamp already
+# processed. -t stamps only the FIRST line of each frame, so a forward pass
+# propagates each frame's stamp to its unstamped continuation lines (Traceback
+# bodies, pg DETAIL blocks) until the next stamp — without propagation those
+# lines would fall back to "untimestamped" and be re-recorded/re-digested
+# every tick, the exact bug class this fixes. The watermark is derived from
+# DOCKER stamps ONLY: a date-like token inside the log body (pg/assi-box app
+# stamps, message text) must never become one — a past date would drop the
+# line forever, a future date would poison the watermark, trip the now()+300
+# reset every tick and re-count the whole window on every sweep. A line whose
+# (frame or inherited) stamp is <= the watermark was already processed by an
+# earlier sweep and never reaches record(); the watermark advances to the
+# newest DOCKER stamp SEEN even for dropped/ignored lines; a watermark in the
+# future (host clock jumped back) resets so the sweep can never go blind.
+# KNOWN GAP (inherent to stamp-based dedup): a backward clock step < 300s does
+# NOT trip the reset, so lines stamped <= wm during the step are dropped for
+# the step's duration (at most one ~16m window); a step > 5 min trips the
+# reset and costs one full-window re-count (a seed tick — see record's
+# bump_new below).
+DOCKER_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)(?=\s|$)")
+
+
+def parse_docker_ts(line):
+    """Epoch seconds of the line's `docker logs -t` RFC3339 stamp, else None.
+    DOCKER stamps ONLY — deliberately no app-stamp fallback (see above)."""
+    m = DOCKER_TS_RE.match(line)
+    if not m:
+        return None
+    s = re.sub(r"(\.\d{6})\d+", r"\1", m.group(1))  # fromisoformat caps at 6 frac digits
+    try:
+        from datetime import datetime, timezone as tz
+        t = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=tz.utc)   # naive stamps are UTC (missed-cron rule)
+        return t.timestamp()
+    except ValueError:
+        return None
+
+
+def strip_docker_ts(line):
+    """Display/ingest form: drop the `docker logs -t` stamp and exactly ONE
+    space, restoring the byte-identical pre-(-t) line for alert/digest text,
+    agent-queue dedup keys and every downstream regex. (lstrip would also eat
+    the app line's OWN leading spaces and silently change signatures.)"""
+    m = DOCKER_TS_RE.match(line)
+    if not m:
+        return line
+    rest = line[m.end():]
+    return rest[1:] if rest.startswith(" ") else rest
+
+
 def run(cmd, timeout=60):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
                           errors="replace")   # never crash on non-UTF-8 container output
@@ -242,6 +300,8 @@ class Sentinel:
             self.crit_out.extend(pc)
             self.st["pending_crit"] = []
         self.src_crit_budget = {}  # per-source crit cap against dedup-bypass spam
+        self.tick_new = {}     # per-sig NEW matches this tick — escalation honesty
+        self.last_line_ts = self.st.setdefault("last_line_ts", {})  # per-source watermark
         self.agent_q = list(self.st.get("agent_review_queue") or [])  # assi-box tool errors (in-memory VIEW)
         self.pending_agent_adds = []  # new queue entries this tick — merged into the DISK queue at save
         self.digest_accum = self.st.setdefault("digest", {})  # minor sigs pending digest
@@ -355,11 +415,20 @@ class Sentinel:
 
     # --- dedup decision. CRIT: cooldown + escalation -> immediate print.
     #     MINOR: never printed, always accumulated for the digest.
-    def record(self, source, severity, line):
+    # bump_new=False — seed/reset tick (first sweep of a source, or right
+    #             after a future-stamp reset): the whole 16m window
+    #             legitimately enters the counts, but it is NOT new news —
+    #             without this, a deploy or a clock reset could fire a
+    #             one-off false "count doubled" escalation on pre-existing
+    #             lines. The tick_new>0 escalation guard only has teeth if
+    #             these ticks leave tick_new at 0.
+    def record(self, source, severity, line, bump_new=True):
         sig = hashlib.sha1((source + normalize(line)).encode()).hexdigest()[:16]
         e = self.sigs.get(sig) or {"count": 0, "first": now(), "last_alert": 0, "sev": severity}
         prev_alert_count = e.get("alerted_at_count", 0)
         e["count"] += 1
+        if bump_new:
+            self.tick_new[sig] = self.tick_new.get(sig, 0) + 1
         e["last"] = now()
         e["sev"] = severity
 
@@ -389,12 +458,19 @@ class Sentinel:
                     "first": acc["first"] if acc else e["first"]}
                 return
             cooled = now() - e["last_alert"] > COOLDOWN_H * 3600
-            doubled = e["count"] >= max(2, prev_alert_count * 2)
+            # DOUBLING is computed on GENUINE counts only: counts grow solely
+            # via sweep-recorded matches, and the escalation additionally
+            # requires the CURRENT tick to have added genuinely-new matches
+            # for THIS sig (seed/reset ticks bump count but NOT tick_new).
+            # A re-read of old lines can never re-fire "count doubled" again.
+            doubled = (e["count"] >= max(2, prev_alert_count * 2)
+                       and self.tick_new.get(sig, 0) > 0)
             if cooled or (doubled and now() - e["last_alert"] > 3600):
                 mark = "🔴"
                 rep = f"{mark} **{source}** ×{e['count']}"
                 if e["last_alert"] and doubled:
-                    rep += " (escalating — count doubled)"
+                    # cumulative ×N is fine to show; the doubling behind it is genuine
+                    rep += f" (escalating — count doubled, +{self.tick_new.get(sig, 0)} new)"
                 rep += f"\n`{line.strip()[:220]}`"
                 out = rep
                 self.src_crit_budget[source] = budget + 1
@@ -418,6 +494,7 @@ class Sentinel:
 
     # ---------- sources ----------
     def check_docker(self):
+        self.tick_new = {}   # per-sig NEW-match counts live for exactly one tick — reset HERE
         try:
             ps = run(["docker", "ps", "--format", "{{.Names}}"])
             if ps.returncode != 0:
@@ -478,8 +555,8 @@ class Sentinel:
                                 f"scanned, remaining skipped this tick")
                     break
                 try:
-                    lg = run(["docker", "logs", "--since", since, "--tail", "2000", name],
-                             timeout=tmo)
+                    lg = run(["docker", "logs", "-t", "--since", since,
+                              "--tail", "2000", name], timeout=tmo)
                 except subprocess.TimeoutExpired as e:
                     timeouts += 1
                     if timeouts > 3:
@@ -500,46 +577,86 @@ class Sentinel:
                                 f"docker logs hangs on container {name} (timed out "
                                 f"{getattr(e, 'timeout', tmo)}s even for --tail) — "
                                 f"container stdio wedged; restart usually fixes")
-                    # salvage whatever output arrived before the kill
+                    # salvage whatever output arrived before the kill — the
+                    # SAME filter+watermark helper as the normal sweep path,
+                    # or a wedged container's salvaged tail would re-record
+                    # every tick (and the watermark would never advance)
                     if e.stdout or e.stderr:
-                        for ln in ((e.stdout or b"") + (e.stderr or b"")).decode(
-                                "utf-8", errors="replace").splitlines()[-MAX_LINES_PER_SRC:]:
-                            if is_review_pg_stmt_echo(name, ln):
-                                continue   # same scoped echo drop as the main sweep path
-                            sev = classify(ln)
-                            if sev:
-                                self.record(f"docker:{name}", sev, ln)
+                        self.sweep_lines(name, ((e.stdout or b"") + (e.stderr or b"")).decode(
+                                "utf-8", errors="replace").splitlines())
                     continue
                 except Exception as e2:
                     self.record(f"docker:{name}", "minor",
                                 f"docker logs failed on {name}: {type(e2).__name__}")
                     continue
-                lines = (lg.stdout + lg.stderr).splitlines()
-                fold = pg_stmt_fold_indices(name, lines)   # empty unless a stmt echo was dropped
-                matched = 0
-                for k, ln in enumerate(reversed(lines)):   # newest FIRST: a flood can't push crits out of the cap
-                    if matched >= MAX_LINES_PER_SRC:
-                        break
-                    if (len(lines) - 1 - k) in fold:
-                        continue   # belongs to an already-dropped statement echo (continuation fold)
-                    if is_review_pg_stmt_echo(name, ln):
-                        continue   # column-name "traceback" in a stmt echo, not a real Traceback
-                    sev = classify(ln)
-                    if name == "assi-box" and AGENT_ERR_RE.search(ln):
-                        self.queue_agent_error(ln)   # agent self-friction -> review queue, not alert
-                        continue
-                    if sev == "minor" and name in SCOPED_MINOR_IGNORE \
-                            and SCOPED_MINOR_IGNORE[name].search(ln):
-                        continue   # Dor-approved per-container noise decision
-                    if sev == "minor" and is_staging_nightly_noise(name, ln):
-                        continue   # nightly-suite fixture noise, 00:50-01:35 UTC window only
-                    if sev:
-                        self.record(f"docker:{name}", sev, ln)
-                        matched += 1
+                self.sweep_lines(name, (lg.stdout + lg.stderr).splitlines())
             self.tick_ok()
         except Exception as e:
             self.tick_fail()
             self.record("docker", "crit", f"sentinel could not inspect docker: {type(e).__name__} {e}")
+
+    # --- stale-window sweep (2026-12-06): filter + record + watermark advance
+    # for ONE container's log lines. Shared by the normal sweep path AND the
+    # TimeoutExpired salvage path (see above). Ingest rule: the -t stamp is
+    # stripped HERE, right after stamp extraction, so EVERY downstream regex
+    # (classify/IGNORE, SCOPED_MINOR_IGNORE, is_review_pg_stmt_echo,
+    # AGENT_ERR_RE, staging noise, pg fold) sees the exact pre-(-t) line
+    # format — no regex had to be taught the prefix.
+    def sweep_lines(self, name, lines):
+        src = f"docker:{name}"
+        prev_wm = self.last_line_ts.get(src, 0)
+        reset = prev_wm > now() + 300   # future stamp: clock jumped back — re-open the window
+        wm = 0 if reset else prev_wm
+        # seed/reset tick (first sweep per source, or the reset above): the
+        # whole window is legitimately counted but is NOT new news — record()
+        # must not bump tick_new, or a deploy/reset could fire a one-off
+        # false "count doubled" escalation (see record's bump_new).
+        bump_new = wm != 0
+        # forward pass: `docker logs -t` stamps only the FIRST line of each
+        # frame; propagate each frame's docker stamp to the unstamped
+        # continuation lines that follow it, until the next stamp. A
+        # Traceback body can then neither fall back to "untimestamped ->
+        # re-recorded every tick" nor pick up a bogus date-like token from
+        # the log body as its watermark stamp.
+        disp = []   # pre-(-t) line format, byte-identical ingest for everything downstream
+        eff = []    # per-line effective stamp: the frame's docker stamp, or inherited
+        newest = 0  # watermark advances ONLY on real docker stamps
+        cur = None
+        for ln in lines:
+            ts = parse_docker_ts(ln)
+            if ts is not None:
+                cur = ts
+                if ts > newest:
+                    newest = ts
+            eff.append(cur)
+            disp.append(strip_docker_ts(ln))
+        fold = pg_stmt_fold_indices(name, disp)   # empty unless a stmt echo was dropped
+        matched = 0
+        for i in range(len(lines) - 1, -1, -1):  # newest FIRST: a flood can't push crits out of the cap
+            if matched >= MAX_LINES_PER_SRC:
+                break
+            d = disp[i]
+            ets = eff[i]
+            if ets is not None and ets <= wm:
+                continue   # seen in an earlier sweep (incl. frame continuations) — never re-recorded
+            if i in fold:
+                continue   # belongs to an already-dropped statement echo (continuation fold)
+            if is_review_pg_stmt_echo(name, d):
+                continue   # column-name "traceback" in a stmt echo, not a real Traceback
+            sev = classify(d)
+            if name == "assi-box" and AGENT_ERR_RE.search(d):
+                self.queue_agent_error(d)   # agent self-friction -> review queue, not alert
+                continue
+            if sev == "minor" and name in SCOPED_MINOR_IGNORE \
+                    and SCOPED_MINOR_IGNORE[name].search(d):
+                continue   # Dor-approved per-container noise decision
+            if sev == "minor" and is_staging_nightly_noise(name, d):
+                continue   # nightly-suite fixture noise, 00:50-01:35 UTC window only
+            if sev:
+                self.record(src, sev, d, bump_new=bump_new)
+                matched += 1
+        if newest:
+            self.last_line_ts[src] = max(wm, newest)
 
     def check_crons(self):
         try:

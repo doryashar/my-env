@@ -3,6 +3,16 @@ tmp
 private
 private_encrypted
 bin/bw
+# Personal repo config (real values; template is repo.conf.example)
+config/repo.conf
+
+# Vendored toolchains and binaries: kept on disk, installed on demand by setup.sh
+/bin/
+/go-1.27.0/
+
+# Editor and tool backups inside live config directories (config/opencode is ~/.config/opencode)
+config/opencode/*.bak*
+config/opencode/*.rea.backup*
 
 # Python
 __pycache__/

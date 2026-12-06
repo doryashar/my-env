@@ -1,10 +1,16 @@
 #!/bin/bash
 set -euo pipefail
+# Decrypted tree, hash files and temp dirs must never be group/world readable
+umask 077
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 ENV_DIR="$(cd "$(dirname "$SCRIPT_DIR")/.." && pwd)"
 source "$ENV_DIR/functions/common_funcs"
 
-[[ -d ~/.ssh ]] && ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null || true
+# Add GitHub's host keys once: ~/.ssh is the decrypted tree, and every change
+# there counts as a local change at the next comparison.
+if [[ -d "$HOME/.ssh" ]] && ! ssh-keygen -F github.com -f "$HOME/.ssh/known_hosts" >/dev/null 2>&1; then
+    ssh-keyscan github.com 2>/dev/null >> "$HOME/.ssh/known_hosts" || true
+fi
 
 # Load configuration (including BW_EMAIL).
 # repo.conf sets ENV_DIR for interactive shells; preserve the value
@@ -18,12 +24,16 @@ fi
 
 # Configuration variables
 REMOTE_REPO="${PRIVATE_URL:-git@github.com:doryashar/encrypted.git}"
-LOCAL_REPO_PATH="$ENV_DIR/tmp/private_encrypted"
-DECRYPTED_DIR="$ENV_DIR/tmp/private"
-LOCAL_HASH_FILE="$ENV_DIR/tmp/local_hashes"
-TEMP_DIR="$ENV_DIR/tmp/private_encrypted-sync-temp"
-# IDENTITY_FILE="$ENV_DIR/tmp/private/age-key"
-RECIPIENTS_FILE="$ENV_DIR/tmp/private/age-recipients"
+LOCAL_REPO_PATH="$ENV_DIR/var/private_encrypted"
+DECRYPTED_DIR="$ENV_DIR/var/private"
+LOCAL_HASH_FILE="$ENV_DIR/var/local_hashes"
+TEMP_DIR="$ENV_DIR/var/private_encrypted-sync-temp"
+# IDENTITY_FILE="$ENV_DIR/var/private/age-key"
+RECIPIENTS_FILE="$ENV_DIR/var/private/age-recipients"
+
+# Editor/backup debris that must never leave the decrypted tree.
+# Applied consistently to hashing, change detection and encryption.
+DEBRIS_PREDICATE=( \( -name '*~' -o -name '#*#' -o -name '*.bak' -o -name '*.bak-*' \) )
 
 _AGE_IDENTITY_FILE=""
 _cleanup_age_identity() {
@@ -36,15 +46,16 @@ _cleanup_age_identity() {
 # Only one EXIT trap is allowed per shell; cleanup() chains both.
 # (Do NOT add a second `trap … EXIT` here — it would replace cleanup.)
 
-get_age_identity_file() {
+# Write AGE_SECRET to a private identity file, once. Call it as a plain
+# command, never inside $(...): the assignment would be lost with the
+# subshell, and cleanup would never find (or remove) the file.
+ensure_age_identity() {
   if [[ -n "$_AGE_IDENTITY_FILE" ]]; then
-    echo "$_AGE_IDENTITY_FILE"
-    return
+    return 0
   fi
   _AGE_IDENTITY_FILE=$(mktemp)
   chmod 600 "$_AGE_IDENTITY_FILE"
-  echo "$AGE_SECRET" > "$_AGE_IDENTITY_FILE"
-  echo "$_AGE_IDENTITY_FILE"
+  printf '%s\n' "$AGE_SECRET" > "$_AGE_IDENTITY_FILE"
 }
 
 # Ensure age encryption tool is installed
@@ -63,7 +74,7 @@ ensure_age_installed() {
   if command_exists age; then
     age_bin=$(command -v age)
     if "$age_bin" --version &>/dev/null; then
-      debug "age encryption tool is installed and working: $age_bin"
+      log_debug "age encryption tool is installed and working: $age_bin"
       return 0
     else
       warning "age binary exists but cannot be executed (wrong architecture?): $age_bin"
@@ -100,7 +111,7 @@ ensure_age_installed() {
   fi
   
   if command_exists age && age --version &>/dev/null; then
-    debug "age encryption tool installed successfully"
+    log_debug "age encryption tool installed successfully"
     return 0
   else
     error "age installation completed but binary still not working"
@@ -152,13 +163,16 @@ decrypt_file() {
   local source="$1"
   local dest="$2"
   local temp_file
+  local identity_file
   temp_file=$(mktemp "${TEMP_DIR}/decrypted_temp.XXXXXX")
+  ensure_age_identity
+  identity_file="$_AGE_IDENTITY_FILE"
 
   # Create destination directory if it doesn't exist
   mkdir -p "$(dirname "$dest")"
 
   # Decrypt the file
-  age -d -i "$(get_age_identity_file)" -o "$temp_file" "$source" #Instead of using -i $IDENTITY_FILE
+  age -d -i "$identity_file" -o "$temp_file" "$source"
 
   # Check if it's a tar archive (directory)
   if tar -tf "$temp_file" &> /dev/null; then
@@ -192,12 +206,12 @@ encrypt_recursive() {
   
   mkdir -p "$dest_dir"
   
-  find "$source_dir" -type f -not -path "*/\.*" | while read -r file; do
+  find "$source_dir" -type f -not -path "*/\.*" -not "${DEBRIS_PREDICATE[@]}" | while read -r file; do
     rel_path="${file#$source_dir/}"
     dest_file="$dest_dir/$rel_path.age"
     mkdir -p "$(dirname "$dest_file")"
     encrypt_file "$file" "$dest_file"
-    debug "Encrypted: $rel_path"
+    log_debug "Encrypted: $rel_path"
   done
 }
 
@@ -219,14 +233,16 @@ decrypt_recursive() {
   
   mkdir -p "$dest_dir"
   
-  find "$source_dir" -type f -name "*.age" | while read -r file; do
+  # The loop runs in this shell, not in a pipeline: ensure_age_identity
+  # must set _AGE_IDENTITY_FILE in the shell whose cleanup removes it.
+  while read -r file; do
     rel_path="${file#$source_dir/}"
     rel_path="${rel_path%.age}"  # Remove .age extension
     dest_file="$dest_dir/$rel_path"
     mkdir -p "$(dirname "$dest_file")"
     decrypt_file "$file" "$dest_file"
     info "Decrypted: $rel_path"
-  done
+  done < <(find "$source_dir" -type f -name "*.age")
 }
 
 # Generate hash file for directory contents
@@ -239,11 +255,14 @@ decrypt_recursive() {
 #   0 - Success
 #
 # Side Effects:
-#   - Creates hash file with permissions, timestamps, paths, and SHA256 hashes
+#   - Creates hash file with content-only, relative-path SHA256 hashes
 hashit() {
   dir="$1"
   temp_hash_file="$2"
-  find "$dir" -type f -not -path "*/\.*" -printf "%M %TY-%Tm-%Td %TH:%TM:%TS %p\n" -exec sha256sum {} \; | sort > "$temp_hash_file"
+  # Content-only, relative-path hashes: perms/mtime would flag no-op
+  # changes (touch/chmod) and absolute paths break when ENV_DIR moves.
+  (cd "$dir" && find . -type f -not -path "*/.*" -not "${DEBRIS_PREDICATE[@]}" -print0 \
+    | sort -z | xargs -0 -r sha256sum) > "$temp_hash_file"
 }
 
 # Check if files in directory have changed since last hash
@@ -498,12 +517,17 @@ validate_merged_files() {
 #   - Sets BW_PASSWORD environment variable
 #   - Exits if password is empty
 get_bw_password() {
+    if ! can_ask; then
+        error "Bitwarden master password is required and there is no terminal to ask for it"
+        exit 1
+    fi
     if [[ -t 0 ]]; then
-        read -s -p "Enter your BitWarden password: " BW_PASSWORD
+        read -s -p "Enter your BitWarden password: " BW_PASSWORD || BW_PASSWORD=""
     else
         echo -n "Enter your BitWarden password: "
-        read -s BW_PASSWORD < /dev/tty
+        read -s BW_PASSWORD </dev/tty || BW_PASSWORD=""
     fi
+    echo
     if [[ -z "$BW_PASSWORD" ]]; then
         error "Bitwarden master password is required"
         exit 1
@@ -527,38 +551,38 @@ get_bw_password() {
 #   - Sets AGE_SECRET environment variable
 get_age_secret() {
     if [[ -n "${AGE_SECRET:-}" ]]; then
-        debug "Using AGE_SECRET from environment"
+        log_debug "Using AGE_SECRET from environment"
         return 0
     fi
 
     local secret_file="$HOME/.config/age/secret"
     if [[ -f "$secret_file" ]]; then
         export AGE_SECRET=$(cat "$secret_file")
-        debug "Using AGE_SECRET from $secret_file"
+        log_debug "Using AGE_SECRET from $secret_file"
         return 0
     fi
 
     if [[ -n "${BW_SESSION:-}" ]] && command_exists bw; then
         local secret
-        secret=$(bw get password AGE_SECRET 2>/dev/null || echo "")
+        secret=$(bw_get_secret AGE_SECRET 2>/dev/null || echo "")
         if [[ -n "$secret" ]]; then
             export AGE_SECRET="$secret"
-            debug "Using AGE_SECRET from Bitwarden"
+            log_debug "Using AGE_SECRET from Bitwarden"
             return 0
         fi
     fi
 
-    if [[ -t 0 ]] || [[ -c /dev/tty ]]; then
+    if can_ask; then
         echo -n "Enter AGE_SECRET (encryption key): "
         if [[ -t 0 ]]; then
-            read -rs AGE_SECRET
+            read -rs AGE_SECRET || AGE_SECRET=""
         else
-            read -rs AGE_SECRET < /dev/tty
+            read -rs AGE_SECRET </dev/tty || AGE_SECRET=""
         fi
         echo
         if [[ -n "$AGE_SECRET" ]]; then
             export AGE_SECRET
-            debug "Using AGE_SECRET from manual input"
+            log_debug "Using AGE_SECRET from manual input"
             return 0
         fi
     fi
@@ -579,20 +603,20 @@ get_age_secret() {
 #   - May call get_bw_password() if session is locked
 get_secret_keys() {
     if get_age_secret; then
-        debug "AGE_SECRET obtained via fallback chain"
+        log_debug "AGE_SECRET obtained via fallback chain"
     else
         if [[ "${BW_AUTH_STATUS:-}" == "skipped" ]]; then
-            debug "Bitwarden skipped in parent process"
+            log_debug "Bitwarden skipped in parent process"
             return 1
         fi
 
         if [[ "${BW_AUTH_STATUS:-}" == "failed" ]]; then
-            debug "Bitwarden auth failed in parent process"
+            log_debug "Bitwarden auth failed in parent process"
             return 1
         fi
 
         if [[ -n "${BW_SESSION:-}" ]] && bw get status &>/dev/null; then
-            debug "Using existing BW_SESSION from parent process"
+            log_debug "Using existing BW_SESSION from parent process"
         else
             if [[ -z "${BW_EMAIL:-}" ]]; then
                 warning "BW_EMAIL environment variable not set. Please add it to config/repo.conf"
@@ -641,7 +665,7 @@ get_secret_keys() {
                 fi
                 info "Vault unlocked successfully!"
             else
-                debug "Using existing BitWarden session."
+                log_debug "Using existing BitWarden session."
             fi
         fi
 
@@ -652,7 +676,7 @@ get_secret_keys() {
     fi
 
     if [[ -n "${BW_SESSION:-}" ]] && command_exists bw; then
-        export GITHUB_SSH_PRIVATE_KEY=${GITHUB_SSH_PRIVATE_KEY:-$(bw get password GITHUB_API_KEY 2>/dev/null || echo "")}
+        export GITHUB_SSH_PRIVATE_KEY=${GITHUB_SSH_PRIVATE_KEY:-$(bw_get_secret GITHUB_API_KEY 2>/dev/null || echo "")}
     fi
 
     return 0
@@ -710,7 +734,7 @@ clone_private_repo() {
     owner_repo=$(echo "$repo_url" | sed -E 's|.*github.com[:/]([^/]+/[^/]+).*|\1|; s|\.git$||')
     
     if [[ -d "$target_dir/.git" ]]; then
-        debug "Repository already cloned at $target_dir"
+        log_debug "Repository already cloned at $target_dir"
         return 0
     fi
     
@@ -900,8 +924,12 @@ show_file_diff() {
     if [[ "$change_type" == "remote" ]]; then
         local temp_file="$TEMP_DIR/remote_decrypted_temp_$$.txt"
 
-        git show HEAD:"$encrypted_file" 2>/dev/null | age -d -i "$(get_age_identity_file)" -o "$TEMP_DIR/current_decrypted" 2>/dev/null || true
-        git show @{upstream}:"$encrypted_file" 2>/dev/null | age -d -i "$(get_age_identity_file)" -o "$TEMP_DIR/remote_decrypted" 2>/dev/null || true
+        local identity_file
+        ensure_age_identity
+        identity_file="$_AGE_IDENTITY_FILE"
+
+        git show HEAD:"$encrypted_file" 2>/dev/null | age -d -i "$identity_file" -o "$TEMP_DIR/current_decrypted" 2>/dev/null || true
+        git show @{upstream}:"$encrypted_file" 2>/dev/null | age -d -i "$identity_file" -o "$TEMP_DIR/remote_decrypted" 2>/dev/null || true
 
         if [[ -f "$TEMP_DIR/current_decrypted" ]] && [[ -f "$TEMP_DIR/remote_decrypted" ]]; then
             if command_exists diff; then
@@ -976,7 +1004,7 @@ main() {
   fi
     
   # Ensure age is installed
-  debug "Ensuring AGE is installed and setting up the secret from BW"
+  log_debug "Ensuring AGE is installed and setting up the secret from BW"
   ensure_age_installed
   
   if ! get_secret_keys; then
@@ -988,10 +1016,25 @@ main() {
       echo "  2. Run: bw login"
       echo "  3. Re-run this script after authenticating"
     else
-      debug "Bitwarden unavailable, skipping encrypted sync"
+      log_debug "Bitwarden unavailable, skipping encrypted sync"
     fi
     exit 0
   fi
+
+  # Cache the age identity locally (0600) so unattended syncs (cron)
+  # never need the Bitwarden master password. Remove the file to force
+  # vault retrieval again (e.g. after key rotation).
+  local age_cache="$HOME/.config/age/secret"
+  if [[ ! -f "$age_cache" ]]; then
+    mkdir -p "$(dirname "$age_cache")"
+    printf '%s\n' "$AGE_SECRET" > "$age_cache"
+    chmod 600 "$age_cache"
+    info "Cached age identity to $age_cache"
+  fi
+
+  # One private identity file for every decryption in this run; the EXIT
+  # trap removes it
+  ensure_age_identity
 
   # Create necessary directories
   mkdir -p "$TEMP_DIR"
@@ -1019,8 +1062,7 @@ main() {
     info "Initial Decrypting now from $LOCAL_REPO_PATH to $DECRYPTED_DIR"
     decrypt_recursive "$LOCAL_REPO_PATH" "$DECRYPTED_DIR"
     hashit "$DECRYPTED_DIR" "$LOCAL_HASH_FILE"
-    chmod 600 "$DECRYPTED_DIR"/ssh/* 2>/dev/null || true
-    chmod 600 "$DECRYPTED_DIR"/ssh/secrets 2>/dev/null || true
+    chmod -R go-rwx "$DECRYPTED_DIR"
     if [[ ! -d "$DECRYPTED_DIR/ssh" ]] || [[ -z "$(ls -A "$DECRYPTED_DIR/ssh" 2>/dev/null)" ]]; then
       warning "Decrypted ssh directory is empty or missing: $DECRYPTED_DIR/ssh"
       warning "Ensure sync_dotfiles.sh has run to create ~/.ssh symlink"
@@ -1043,13 +1085,13 @@ main() {
 
   # Check for remote changes
   cd "$LOCAL_REPO_PATH" || exit 1
-  debug "Checking for remote changes..."
+  log_debug "Checking for remote changes..."
   git fetch 2>/dev/null || true
-  debug "Checking if there are any updates in local"
+  log_debug "Checking if there are any updates in local"
   
   # Handle empty repos (no commits yet)
   if ! git rev-parse HEAD &>/dev/null; then
-    debug "Empty repository (no commits)"
+    log_debug "Empty repository (no commits)"
     if [[ -d "$DECRYPTED_DIR" ]] && [[ -n "$(ls -A "$DECRYPTED_DIR" 2>/dev/null)" ]]; then
       info "Local files exist but repo is empty - will push local changes"
       local_changed=1
@@ -1060,7 +1102,7 @@ main() {
     fi
   else
     local_current=$(git rev-parse HEAD)
-    debug "Checking if there are any updates in remote"
+    log_debug "Checking if there are any updates in remote"
     remote_current=$(git rev-parse @{upstream} 2>/dev/null || echo "$local_current")
     
     remote_changed=0
@@ -1069,15 +1111,15 @@ main() {
       info "Remote has changes."
       remote_changed=1
     else
-      debug "Remote is up-to-date."
+      log_debug "Remote is up-to-date."
     fi
     
     # Check if local decrypted files changed
-    debug "Checking for local changes..."
+    log_debug "Checking for local changes..."
     local_changed=0
 
     if has_changed "$DECRYPTED_DIR" "$LOCAL_HASH_FILE"; then
-      debug "Local files unchanged."
+      log_debug "Local files unchanged."
     else
       info "Local files have changed."
       local_changed=1
@@ -1092,7 +1134,7 @@ main() {
 
   # Case 1: No changes anywhere
   if [[ $remote_changed -eq 0 ]] && [ "$local_changed" -eq 0 ]; then
-    debug "No changes detected. Nothing to do."
+    log_debug "No changes detected. Nothing to do."
     exit 0
   fi
   
@@ -1109,8 +1151,9 @@ main() {
     git pull || { error "Failed to pull remote changes."; exit 1; }
     rm -rf "$DECRYPTED_DIR"/*
     decrypt_recursive "$LOCAL_REPO_PATH" "$DECRYPTED_DIR"
+    chmod -R go-rwx "$DECRYPTED_DIR"
     hashit "$DECRYPTED_DIR" "$LOCAL_HASH_FILE"
-    debug "Local files updated successfully."
+    log_debug "Local files updated successfully."
     exit 0
   fi
   
@@ -1119,6 +1162,9 @@ main() {
     show_changed_files_and_confirm "local"
 
     info "Encrypting and pushing local changes..."
+
+    # The decrypted tree must never be group/world readable, on this path too
+    chmod -R go-rwx "$DECRYPTED_DIR"
 
     #TODO: sync only files that were changed / added / removed
 
@@ -1135,7 +1181,7 @@ main() {
       || warning "Nothing to commit for encrypted update."
     git push || { error "Failed to push changes."; exit 1; }
     mv "$TEMP_DIR/temp_hashes" "$LOCAL_HASH_FILE"
-    debug "Local changes encrypted and pushed successfully."
+    log_debug "Local changes encrypted and pushed successfully."
     exit 0
   fi
   
@@ -1212,6 +1258,7 @@ main() {
 
     # Copy merged files to decrypted directory
     cp -R "$MERGED_DIR/"* "$DECRYPTED_DIR/" 2>/dev/null || true
+    chmod -R go-rwx "$DECRYPTED_DIR"
 
     # Encrypt merged files
     encrypt_recursive "$DECRYPTED_DIR" "$LOCAL_REPO_PATH"
@@ -1226,7 +1273,7 @@ main() {
       || warning "Nothing to commit after merge."
     git push || { error "Failed to push merged changes."; exit 1; }
 
-    debug "Files merged, encrypted, and pushed successfully."
+    log_debug "Files merged, encrypted, and pushed successfully."
     exit 0
   fi
 }
@@ -1241,15 +1288,17 @@ main() {
 # Side Effects:
 #   - Removes TEMP_DIR
 cleanup() {
-  debug "Cleaning up temporary files..."
+  log_debug "Cleaning up temporary files..."
   _cleanup_age_identity
   rm -rf "$TEMP_DIR"
-  debug "Done cleanup."
+  log_debug "Done cleanup."
 }
 
 # Set cleanup on exit (single trap — chains age-identity cleanup + tempdir cleanup)
 trap cleanup EXIT
 
-# Run main function
-main
+# Run only when executed. Sourced, the file just loads its functions.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main
+fi
 

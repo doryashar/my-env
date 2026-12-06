@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/../../functions/pingme"
 
 if [[ -z "${TELEGRAM_CHAT_ID:-}" || -z "${TELEGRAM_BOT_TOKEN:-}" ]]; then
-  SECRETS_FILE="${ENV_DIR:-$HOME/env}/tmp/private/secrets"
+  SECRETS_FILE="${ENV_DIR:-$HOME/env}/var/private/secrets"
   if [[ -f "$SECRETS_FILE" ]]; then
     source "$SECRETS_FILE"
   else
@@ -45,7 +45,7 @@ log() {
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"
 }
 
-debug() {
+log_debug() {
   if [[ "$DEBUG" == "1" ]]; then
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [DEBUG] $*" >> "$LOG_FILE"
   fi
@@ -112,12 +112,12 @@ while true; do
     fi
 
     log "New alert: $title (id=$alert_id, areas=$area_count)"
-    debug "$clean"
+    log_debug "$clean"
 
     if [[ -n "${MARK:-}" ]]; then
       matched=$(echo "$clean" | jq -r '(.data // [])[]' | grep -E "$MARK" || true)
       if [[ -z "$matched" ]]; then
-        debug "No match for MARK='$MARK', skipping notification"
+        log_debug "No match for MARK='$MARK', skipping notification"
         sleep "$POLL_INTERVAL"
         continue
       fi

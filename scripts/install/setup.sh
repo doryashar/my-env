@@ -35,13 +35,15 @@ DEFAULT_REPO_URL="https://github.com/doryashar/my-env.git"
 
 # Check if running from a file (not piped)
 if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
-    SCRIPT_PATH="${BASH_SOURCE[0]}"
+    # Resolve symlinks: scripts/setup.sh -> install/setup.sh is a supported
+    # entry point, and the layout check below is relative to the real file
+    SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
     SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
     
     # Check if we're running from inside the repo by looking for key files
     # Script lives at scripts/install/ — needs ../../ to reach repo root
-    if [[ -f "$SCRIPT_DIR/../../config/repo.conf" ]] && \
-      [[ -f "$SCRIPT_DIR/../../functions/common_funcs" ]]; then
+    if [[ -f "$SCRIPT_DIR/../../functions/common_funcs" ]] && \
+      [[ -f "$SCRIPT_DIR/../../scripts/sync/sync_env.sh" ]]; then
         # We're in the repo, set ENV_DIR and continue
         ENV_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
     else
@@ -62,11 +64,22 @@ if [[ "${NEEDS_CLONE:-0}" == "1" ]]; then
     echo "Cloning environment repository to $ENV_TARGET..."
     
     if [[ -d "$ENV_TARGET/.git" ]]; then
-        echo -e "${GREEN}[INFO]${NC} Repository already exists at $ENV_TARGET"
+        if [[ -n "${SCRIPT_PATH:-}" ]] && \
+           [[ "$(readlink -f "$ENV_TARGET/scripts/install/setup.sh")" == \
+               "$(readlink -f "$SCRIPT_PATH")" ]]; then
+            layout_msg="Error: already running from $ENV_TARGET, but the"
+            layout_msg="$layout_msg repository layout is incomplete (missing"
+            layout_msg="$layout_msg functions/common_funcs or scripts/sync/sync_env.sh)"
+            echo "$layout_msg"
+            exit 1
+        fi
     else
         if command -v git &>/dev/null; then
             echo -e "${GREEN}[INFO]${NC} Cloning $REPO_URL ..."
-            git clone "$REPO_URL" "$ENV_TARGET"
+            if ! git clone "$REPO_URL" "$ENV_TARGET"; then
+                echo -e "${RED}[ERROR]${NC} git clone failed for $REPO_URL"
+                exit 1
+            fi
             echo -e "${GREEN}[INFO]${NC} Repository cloned successfully"
         else
             echo -e "${RED}[ERROR]${NC} git is required but not installed."
@@ -84,7 +97,8 @@ fi
 set -euo pipefail
 
 # Script directory (we know we're in repo now) — script lives at scripts/install/
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolved through symlinks, like the detection above
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 ENV_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 #########################################################################
@@ -96,7 +110,7 @@ info() {
     echo -e "${GREEN}[INFO] $*${NC}"
 }
 
-debug() {
+log_debug() {
     if [[ -n "${ENV_DEBUG:-}" ]]; then
         local message="$*"
         message=$(echo "$message" | sed -E 's/(AGE_SECRET|BW_PASSWORD|'\
@@ -119,36 +133,48 @@ error() {
     exit 1
 }
 
+# Can a human be asked? stdin is a terminal, or /dev/tty can be opened
+# (curl | bash).
+can_ask() {
+    [[ -t 0 ]] || { : 2>/dev/null </dev/tty; }
+}
+
 # Prompt user for input (works even when piped via curl)
 # Usage: prompt "Question? " variable_name
 # Usage: prompt_yn "Continue? " && do_something
 prompt() {
     local question="$1"
     local var_name="${2:-REPLY}"
-    local answer
-    
+    local answer=""
+
     if [[ -t 0 ]]; then
         read -p "$question" "$var_name"
-    else
+    elif can_ask; then
         echo -n "$question"
-        read -r answer < /dev/tty
+        read -r answer </dev/tty || answer=""
         printf -v "$var_name" '%s' "$answer"
+    else
+        printf -v "$var_name" '%s' ""
+        return 1
     fi
 }
 
 prompt_yn() {
     local question="$1"
-    local reply
-    
+    local reply=""
+
     if [[ -t 0 ]]; then
         read -p "$question" -n 1 -r
         echo
-    else
+    elif can_ask; then
         echo -n "$question"
-        read -r reply < /dev/tty
+        read -r reply </dev/tty || reply=""
         REPLY="${reply:0:1}"
+    else
+        REPLY=""
+        return 1
     fi
-    
+
     [[ "$REPLY" =~ ^[Yy]$ ]]
 }
 
@@ -187,7 +213,7 @@ get_vault_cli() {
 
     if [[ -n "$bw_bin" ]]; then
         if "$bw_bin" --version &>/dev/null; then
-            debug "Bitwarden CLI already installed and working"
+            log_debug "Bitwarden CLI already installed and working"
             return 0
         else
             warning "Existing Bitwarden CLI is broken " \
@@ -209,7 +235,7 @@ get_vault_cli() {
     if [[ -z "$bw_version" ]]; then
         bw_version="2026.2.0"
     fi
-    debug "Installing Bitwarden CLI version: $bw_version"
+    log_debug "Installing Bitwarden CLI version: $bw_version"
 
     local arch_suffix=""
     local machine
@@ -229,13 +255,13 @@ get_vault_cli() {
             arch_suffix=""
             ;;
     esac
-    debug "Architecture: $machine, suffix: ${arch_suffix:-none}"
+    log_debug "Architecture: $machine, suffix: ${arch_suffix:-none}"
 
     local download_url
     download_url="https://github.com/bitwarden/clients/releases"
     download_url+="/download/cli-v${bw_version}"
     download_url+="/bw-linux${arch_suffix}-${bw_version}.zip"
-    debug "Download URL: $download_url"
+    log_debug "Download URL: $download_url"
 
     if ! curl -fsSL -o bw.zip "$download_url" 2>/dev/null; then
         warning "Failed to download Bitwarden CLI v${bw_version} for ${machine}"
@@ -287,13 +313,13 @@ oauth2_authenticate() {
         local status
         status=$(bw status --raw 2>/dev/null || echo '{"status":"unauthenticated"}')
         if [[ "$status" == *"unlocked"* ]]; then
-            debug "BW_SESSION already set and vault unlocked"
+            log_debug "BW_SESSION already set and vault unlocked"
             export BW_AUTH_STATUS="success"
             export BW_SESSION
             return 0
         elif [[ "$status" != *"unauthenticated"* ]]; then
             if bw sync --session "$BW_SESSION" &>/dev/null; then
-                debug "BW_SESSION validated successfully"
+                log_debug "BW_SESSION validated successfully"
                 export BW_AUTH_STATUS="success"
                 export BW_SESSION
                 return 0
@@ -315,7 +341,7 @@ oauth2_authenticate() {
             bw_login_output=$(bw login --apikey 2>&1)
             if [[ $? -ne 0 ]]; then
                 warning "API key authentication failed"
-                debug "bw login --apikey output: $bw_login_output"
+                log_debug "bw login --apikey output: $bw_login_output"
                 export BW_AUTH_STATUS="failed"
                 return 1
             fi
@@ -357,7 +383,7 @@ oauth2_authenticate() {
     fi
 
     if [[ -n "${BW_SESSION:-}" ]]; then
-        debug "BW_SESSION already set, skipping unlock"
+        log_debug "BW_SESSION already set, skipping unlock"
     else
         status=$(bw status --raw 2>/dev/null || echo '{"status":"locked"}')
         
@@ -385,7 +411,7 @@ oauth2_authenticate() {
             export BW_SESSION
             info "Vault unlocked successfully"
         else
-            debug "Already authenticated and unlocked"
+            log_debug "Already authenticated and unlocked"
         fi
     fi
 
@@ -398,6 +424,14 @@ oauth2_authenticate() {
 # GitHub Authentication Functions
 #########################################################################
 
+# Fetch a secret from the vault by item name. Handles both legacy
+# type-1 password items and type-2 secure notes (as created by
+# add_secret in bw_funcs); `bw get password` fails on type-2 items.
+# (setup.sh is self-contained — keep in sync with functions/common_funcs)
+bw_get_secret() {
+    bw get item "$1" 2>/dev/null | jq -r 'if .type == 2 then .notes else .login.password end'
+}
+
 get_github_token() {
     local token="${GITHUB_TOKEN:-}"
     
@@ -407,7 +441,7 @@ get_github_token() {
     fi
     
     if command_exists bw && [[ -n "${BW_SESSION:-}" ]]; then
-        token=$(bw get password GITHUB_API_KEY 2>/dev/null || echo "")
+        token=$(bw_get_secret GITHUB_API_KEY 2>/dev/null || echo "")
         if [[ -n "$token" ]]; then
             echo "$token"
             return 0
@@ -457,7 +491,7 @@ clone_public_repo() {
     info "Cloning public repository..."
 
     if [[ -d "$ENV_DIR/.git" ]]; then
-        debug "Repository already exists at $ENV_DIR"
+        log_debug "Repository already exists at $ENV_DIR"
         return 0
     fi
 
@@ -476,7 +510,7 @@ clone_public_repo() {
     github_token=$(get_github_token)
 
     if [[ -n "$github_token" ]] && [[ "$public_url" == *"github.com"* ]]; then
-        debug "Cloning with HTTPS token..."
+        log_debug "Cloning with HTTPS token..."
         local https_url
         https_url=$(echo "$public_url" | \
           sed 's|git@github.com:|https://github.com/|' | \
@@ -488,7 +522,7 @@ clone_public_repo() {
             git clone "$public_url" "$ENV_DIR" 2>/dev/null || error "Failed to clone repository"
         }
     else
-        debug "Cloning with SSH..."
+        log_debug "Cloning with SSH..."
         git clone "$public_url" "$ENV_DIR" 2>/dev/null || error "Failed to clone repository"
     fi
 
@@ -503,51 +537,52 @@ check_remote_repo_exists() {
         local repo_name="${BASH_REMATCH[2]}"
     elif [[ "$repo_url" =~ github\.com/([^/]+)/(.+)(\.git)? ]]; then
         local owner="${BASH_REMATCH[1]}"
-        local repo_name="${BASH_REMATCH[2]%.git}"
+        local repo_name="${BASH_REMATCH[2]}"
+        repo_name="${repo_name%.git}"
     else
         warning "Could not parse repository URL: $repo_url"
         return 1
     fi
     
-    debug "Checking if repo exists: $owner/$repo_name"
+    log_debug "Checking if repo exists: $owner/$repo_name"
     
     local github_token
     github_token=$(get_github_token)
     if [[ -n "$github_token" ]]; then
-        debug "Checking repo via GitHub API..."
+        log_debug "Checking repo via GitHub API..."
         local http_code
         http_code=$(curl -s -o /dev/null -w "%{http_code}" \
             -H "Authorization: token $github_token" \
             "https://api.github.com/repos/$owner/$repo_name")
         if [[ "$http_code" == "200" ]]; then
-            debug "Repo exists (API)"
+            log_debug "Repo exists (API)"
             return 0
         elif [[ "$http_code" == "404" ]]; then
-            debug "Repo does not exist (API)"
+            log_debug "Repo does not exist (API)"
             return 1
         fi
-        debug "API check returned $http_code, trying other methods..."
+        log_debug "API check returned $http_code, trying other methods..."
     fi
     
     if command_exists gh && gh auth status &>/dev/null; then
-        debug "Checking repo via gh CLI..."
+        log_debug "Checking repo via gh CLI..."
         if gh repo view "$owner/$repo_name" &>/dev/null; then
-            debug "Repo exists (gh CLI)"
+            log_debug "Repo exists (gh CLI)"
             return 0
         else
-            debug "Repo does not exist (gh CLI)"
+            log_debug "Repo does not exist (gh CLI)"
             return 1
         fi
     fi
     
     mkdir -p ~/.ssh
     ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
-    debug "Checking repo via git ls-remote..."
+    log_debug "Checking repo via git ls-remote..."
     if git ls-remote "$repo_url" HEAD &>/dev/null; then
-        debug "Repo exists (git ls-remote)"
+        log_debug "Repo exists (git ls-remote)"
         return 0
     else
-        debug "Repo does not exist or no access (git ls-remote)"
+        log_debug "Repo does not exist or no access (git ls-remote)"
         return 1
     fi
 }
@@ -676,7 +711,7 @@ sync_encrypted_files() {
 
     info "Checking if private repository exists..."
     if check_remote_repo_exists "$private_url"; then
-        debug "Private repository exists, syncing..."
+        log_debug "Private repository exists, syncing..."
         bash "$ENV_DIR/scripts/sync/sync_encrypted.sh" || \
           warning "Encrypted sync failed (non-fatal)"
     else
@@ -714,16 +749,55 @@ generate_config() {
     local config_file="$ENV_DIR/config/repo.conf"
     if [[ ! -f "$config_file" ]]; then
         info "Creating $config_file..."
-        cat > "$config_file" << 'EOF'
-# Remote git repository URL (optional)
-REMOTE_URL="git@github.com:doryashar/my-env"
+
+        local repo_url private_url bw_email q_repo q_private q_bw
+        q_repo="Repository URL for your fork [git@github.com:YOUR_USER/my-env]: "
+        q_private="Private encrypted repo that holds your secrets"
+        q_private="$q_private [git@github.com:YOUR_USER/encrypted.git]: "
+        q_bw="Bitwarden email (optional; the vault unlock step asks for it too): "
+
+        repo_url="${REMOTE_URL:-}"
+        if [[ -z "$repo_url" ]]; then
+            repo_url="$(git -C "$ENV_DIR" remote get-url origin 2>/dev/null || true)"
+        fi
+        if [[ -z "$repo_url" ]]; then
+            if ! prompt "$q_repo" repo_url; then
+                repo_url=""
+            fi
+        fi
+
+        private_url="${PRIVATE_URL:-}"
+        if [[ -z "$private_url" ]]; then
+            if ! prompt "$q_private" private_url; then
+                private_url=""
+            fi
+        fi
+
+        bw_email="${BW_EMAIL:-}"
+        if [[ -z "$bw_email" ]]; then
+            if ! prompt "$q_bw" bw_email; then
+                bw_email=""
+            fi
+        fi
+
+        # Mirrors config/repo.conf.example (real repo.conf is gitignored)
+        # Temp file first: a failed replacement must not leave a half
+        # written repo.conf behind.
+        local tmp_file
+        tmp_file="$(mktemp "$ENV_DIR/config/.repo.conf.XXXXXX")"
+        cat > "$tmp_file" << 'EOF'
+# Remote git repository URL (your fork)
+REMOTE_URL="git@github.com:YOUR_USER/my-env"
 ENV_DIR="${HOME}/env"
 
-# Bitwarden configuration
-export BW_EMAIL="your-email@example.com"
+# Bitwarden account (vault holds AGE_SECRET and GITHUB_API_KEY)
+export BW_EMAIL="${BW_EMAIL:-your-email@example.com}"
 
 # Private encrypted repository
-PRIVATE_URL="git@github.com:doryashar/encrypted.git"
+PRIVATE_URL="git@github.com:YOUR_USER/encrypted.git"
+
+# Upstream for infrastructure updates (keep pointing to the original)
+UPSTREAM_URL="git@github.com:doryashar/my-env.git"
 
 # Display settings
 SHOW_DUFF=off
@@ -736,9 +810,34 @@ SYNC_INTERVAL_DAYS="${SYNC_INTERVAL_DAYS:-7}"
 # Merge conflict resolution strategy: ask, local, remote, rename, ignore
 DEFAULT_CONFLICT_STRATEGY="${DEFAULT_CONFLICT_STRATEGY:-ask}"
 EOF
-        warning "Please edit $config_file and set your BW_EMAIL"
+        awk -v repo_url="$repo_url" -v private_url="$private_url" \
+            -v bw_email="$bw_email" '
+            /^REMOTE_URL=/ && repo_url != "" {
+                print "REMOTE_URL=\"" repo_url "\""; next
+            }
+            /^PRIVATE_URL=/ && private_url != "" {
+                print "PRIVATE_URL=\"" private_url "\""; next
+            }
+            /^export BW_EMAIL=/ && bw_email != "" {
+                print "export BW_EMAIL=\"" "${BW_EMAIL:-" bw_email "}\""
+                next
+            }
+            {print}
+        ' "$tmp_file" > "${tmp_file}.out"
+        mv "${tmp_file}.out" "$tmp_file"
+        mv "$tmp_file" "$config_file"
+
+        local missing=""
+        [[ -z "$repo_url" ]] && missing="REMOTE_URL"
+        [[ -z "$private_url" ]] && missing="${missing:+$missing, }PRIVATE_URL"
+        [[ -z "$bw_email" ]] && missing="${missing:+$missing, }BW_EMAIL"
+        if [[ -n "$missing" ]]; then
+            warning "Edit $config_file before relying on it — still placeholders: $missing"
+        else
+            info "Wrote $config_file"
+        fi
     else
-        debug "Configuration file already exists"
+        log_debug "Configuration file already exists"
     fi
 }
 
@@ -746,7 +845,7 @@ install_docker() {
     info "Setting up Docker..."
 
     if command_exists docker; then
-        debug "Docker already installed"
+        log_debug "Docker already installed"
         return 0
     fi
 
@@ -785,7 +884,7 @@ install_apt_packages() {
     info "Setting up APT packages..."
 
     if ! command_exists apt-get; then
-        debug "Not a Debian-based system, skipping APT packages"
+        log_debug "Not a Debian-based system, skipping APT packages"
         return 0
     fi
 
@@ -798,6 +897,9 @@ install_apt_packages() {
         "zsh"
         "git"
         "curl"
+        "duf"
+        "bat"
+        "ncdu"
         "wget"
         "htop"
         "tree"
@@ -806,6 +908,7 @@ install_apt_packages() {
         "bat"
         "eza"
         "jq"
+        "pipx"
         "unzip"
         "zip"
         "fontconfig"
@@ -824,7 +927,7 @@ install_apt_packages() {
         sudo apt-get update -qq
         sudo apt-get install -y "${missing_packages[@]}"
     else
-        debug "All APT packages already installed"
+        log_debug "All APT packages already installed"
     fi
 }
 
@@ -833,7 +936,7 @@ install_tpm() {
 
     local tpm_dir="$HOME/.tmux/plugins/tpm"
     if [[ -d "$tpm_dir" ]]; then
-        debug "TPM already installed at $tpm_dir"
+        log_debug "TPM already installed at $tpm_dir"
         return 0
     fi
 
@@ -850,8 +953,8 @@ install_tpm() {
 install_pip_packages() {
     info "Setting up PIP packages..."
 
-    if ! command_exists pip3; then
-        debug "pip3 not found, skipping PIP packages"
+    if ! command_exists pipx; then
+        warning "pipx not found (install the 'pipx' package); skipping Python tools"
         return 0
     fi
 
@@ -863,13 +966,15 @@ install_pip_packages() {
         "neovim-remote"
     )
 
+    local installed
+    installed=$(pipx list --short 2>/dev/null | awk '{print $1}')
+
     for pkg in "${packages[@]}"; do
-        if ! pip3 show "$pkg" &> /dev/null; then
-            info "Installing $pkg..."
-            local err
-            err=$(pip3 install --user "$pkg" 2>&1) || warning "Failed to install $pkg: $err"
+        if printf '%s\n' "$installed" | grep -qx "$pkg"; then
+            log_debug "$pkg already installed"
         else
-            debug "$pkg already installed"
+            info "Installing $pkg with pipx..."
+            pipx install "$pkg" || warning "Failed to install $pkg with pipx"
         fi
     done
 }
@@ -880,7 +985,26 @@ setup_cron_jobs() {
     local cron_file="$ENV_DIR/config/crontab"
 
     if [[ -f "$cron_file" ]]; then
-        crontab "$cron_file" 2>/dev/null || warning "Failed to install crontab"
+        local current
+        current=$(crontab -l 2>/dev/null || true)
+
+        if [[ "$current" == "$(cat "$cron_file")" ]]; then
+            info "Installed crontab already matches $cron_file"
+            return 0
+        fi
+
+        echo "--- installed crontab"
+        echo "+++ $cron_file"
+        diff <(printf '%s\n' "$current") "$cron_file" || true
+
+        if prompt_yn "Replace the installed crontab with $cron_file? (y/N) "; then
+            mkdir -p "$ENV_DIR/tmp"
+            printf '%s\n' "$current" \
+                > "$ENV_DIR/tmp/crontab.backup.$(date +%Y%m%d%H%M%S)"
+            crontab "$cron_file" 2>/dev/null || warning "Failed to install crontab"
+        else
+            info "Installed crontab left unchanged"
+        fi
     else
         mkdir -p "$ENV_DIR/config"
         cat > "$cron_file" << 'EOF'
@@ -901,7 +1025,7 @@ setup_binaries() {
     for appimage in "$ENV_DIR"/bin/*.AppImage; do
         if [[ -f "$appimage" ]]; then
             chmod +x "$appimage"
-            debug "Made executable: $appimage"
+            log_debug "Made executable: $appimage"
         fi
     done
 
@@ -912,9 +1036,15 @@ setup_binaries() {
         fi
     done
 
+    if [[ -f "$ENV_DIR/scripts/install/install_binaries.sh" ]]; then
+        bash "$ENV_DIR/scripts/install/install_binaries.sh" || \
+          warning "Some binaries were not installed (non-fatal). Re-run:" \
+            "$ENV_DIR/scripts/install/install_binaries.sh"
+    fi
+
     if [[ ":$PATH:" != *":$ENV_DIR/bin:"* ]]; then
         export PATH="$ENV_DIR/bin:$PATH"
-        debug "Added $ENV_DIR/bin to PATH"
+        log_debug "Added $ENV_DIR/bin to PATH"
     fi
 }
 
@@ -935,7 +1065,7 @@ clone_github_projects() {
               "$projects_dir/$repo_name" 2>/dev/null || \
               warning "Failed to clone $project"
         else
-            debug "$repo_name already exists"
+            log_debug "$repo_name already exists"
         fi
     done
 }
@@ -980,15 +1110,7 @@ setup_zsh() {
             warning "Run this manually later: curl -fsSL https://raw.githubusercontent.com/romkatv/zsh4humans/v5/install | bash -s -- --yes"
         fi
     else
-        debug "z4h already installed"
-    fi
-
-    if [[ -f "$ENV_DIR/dotfiles/.zshrc" ]]; then
-        ln -sf "$ENV_DIR/dotfiles/.zshrc" "$HOME/.zshrc"
-    fi
-
-    if [[ -f "$ENV_DIR/dotfiles/.zshenv" ]]; then
-        ln -sf "$ENV_DIR/dotfiles/.zshenv" "$HOME/.zshenv"
+        log_debug "z4h already installed"
     fi
 
     if [[ "$SHELL" != *"zsh"* ]]; then
@@ -1089,4 +1211,8 @@ main() {
     echo "  3. Run: $ENV_DIR/scripts/sync/sync_env.sh --sync to sync your files"
 }
 
-main "$@"
+# Run only when executed. Sourced, the file just loads its functions
+# (the container tests call them one at a time).
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

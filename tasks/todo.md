@@ -461,3 +461,25 @@ Review found 3 critical + 1 cosmetic-but-certain issue. Plan (TDD):
 - Verified: all 6 suites (log_sentinel, captcha_solver, yad2_watch, fsrv,
   assi_sandbox, gpu_box) Failed: 0 via runner --only; py_compile +
   bash -n clean.
+## monitor-switch hotplug restore (2026-10-15)
+
+## Status: DONE ✅
+
+- [x] Test suite tests/test_monitor_switch_restore.sh (RED: 17/24 failed) + runner wiring
+- [x] State file + `restore` subcommand in bin/monitor-switch (GREEN: 24/24)
+- [x] config/systemd-user/monitor-switch-restore.service + config/udev rule, installed live
+- [x] Live verification: service no-op w/o state; toggle→restore→toggle cycle; udevadm trigger fired restore end-to-end
+- [x] docs/2026-10-15-monitor-switch-restore.md (TESTING.md untouched — newer suites aren't listed there by convention)
+- [x] Full suite: 19/19 pass (--skip-docker)
+- Plan: docs/superpowers/plans/2026-10-15-monitor-switch-restore.md
+
+## Review
+
+Root cause of the gap: all applies used Mutter D-Bus method 1 (temporary,
+chosen to skip the confirmation dialog), so GNOME's monitors.xml never
+recorded script layouts. Fix: own state file + restore subcommand +
+udev→systemd-user-oneshot wiring. Subset restore covers unplug, poll-wait
+covers replug EDID delay. Note: during RED the unmodified script ran the
+REAL helper (no override yet) — the two toggle tests cancelled out and the
+live layout was verified intact afterward; lesson: stub the helper path
+BEFORE first run of a new suite.

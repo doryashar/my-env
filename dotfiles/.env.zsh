@@ -82,13 +82,19 @@ fi
 if [[ $- == *i* ]]; then
     env_debug "Interactive shell detected"
     
-    # Check for updates in background (silent, based on CHECK_INTERVAL_DAYS)
+    # Check for updates in background (prints a note if updates exist)
     check_interval="${CHECK_INTERVAL_DAYS:-1}"
     last_check_age=$(file_age_days "${ENV_DIR}/tmp/last_check")
-    
+
     if [[ $last_check_age -ge $check_interval ]]; then
         env_debug "Running background update check (last check: $last_check_age days ago)"
-        ( "${ENV_DIR}/scripts/sync/sync_env.sh" --check-only 2>/dev/null ) &
+        (
+            check_status=0
+            "${ENV_DIR}/scripts/sync/sync_env.sh" --check-only 2>/dev/null || check_status=$?
+            if [[ $check_status -eq 1 || $check_status -eq 3 ]]; then
+                echo "env update available - run 'envsync' to sync."
+            fi
+        ) &
     else
         env_debug "Skipping update check (last check: $last_check_age days ago)"
     fi
@@ -103,26 +109,8 @@ if [[ $- == *i* ]]; then
         env_debug "Sync not needed (last sync: $last_sync_age days ago)"
     fi
     
-    # Display utilities
-    if [[ "$SHOW_DUFF" = "on" ]]; then
-        env_debug "SHOW_DUFF=on, running duf in background"
-        if command -v duf &>/dev/null; then
-            (duf &)
-        fi
-    else
-        env_debug "SHOW_DUFF=off (set 'on' to enable)"
-    fi
-
-    # Status checks
-    if type kuma_status &>/dev/null; then
-        env_debug "Calling kuma_status"
-        kuma_status
-    fi
-    
-    if type zerotier_clients &>/dev/null; then
-        env_debug "Calling zerotier_clients"
-        zerotier_clients
-    fi
+    # Full status output is on demand via 'termstatus'
+    echo "Write 'termstatus' to see the status."
     
     env_debug "Startup checks complete"
 fi

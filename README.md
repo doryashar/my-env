@@ -210,7 +210,7 @@ SYNC_INTERVAL_DAYS=7
 # Merge conflict resolution strategy
 DEFAULT_CONFLICT_STRATEGY="ask"
 
-# Display settings
+# Display settings (shown by 'termstatus'; startup only prints a hint)
 SHOW_DUFF=off
 SHOW_NEOFETCH=on
 ```

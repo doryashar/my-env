@@ -112,3 +112,21 @@ zerotier_clients() {
             .[] | "\(.name): \(.description) | \(.config.ipAssignments | join(", ")) | \(.lastSeen | tonumber | . / 1000 | todate)"'
     } | { command -v column &>/dev/null && column -t -s '|' -o ' | ' || cat; } | tee "$cache_file"
 }
+
+# Show full terminal status on demand
+#
+# Startup only prints a hint; run 'termstatus' manually to see:
+# disk usage (SHOW_DUFF=on), system info (SHOW_NEOFETCH=on),
+# Uptime Kuma monitors and ZeroTier clients.
+termstatus() {
+    if [[ "${SHOW_DUFF:-}" == "on" ]] && command -v duf &>/dev/null; then
+        duf
+    fi
+
+    if [[ "${SHOW_NEOFETCH:-}" == "on" ]] && command -v neofetch &>/dev/null; then
+        neofetch
+    fi
+
+    type kuma_status &>/dev/null && kuma_status
+    type zerotier_clients &>/dev/null && zerotier_clients
+}

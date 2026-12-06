@@ -28,6 +28,7 @@ RC=0
 run() {
     OUT="$(ENV_DIR="$T/env" \
         SECRETS_HASH_FILE="$T/env/var/local_hashes" \
+        SECRETS_DIR="$T/env/var/private" \
         SECRETS_SEND="$T/send.sh" \
         SECRETS_ENV_FILE="$T/does-not-exist" \
         SECRETS_PING_FILE="$T/ping" \
@@ -99,6 +100,38 @@ touch -d "2 hours ago" "$T/env/var/local_hashes"
 run
 unset SECRETS_MAX_AGE_HOURS
 assert_exit_code 1 "$RC" "S7: two hours old with a one-hour limit exits 1"
+
+# --- S9-S11: an old backup is only stale when the tree changed ---------------------
+# The backup's own hash function decides what "the secrets" are; the test
+# loads it the same way the script does, so both must agree with the backup.
+eval "$(sed -n -e '/^DEBRIS_PREDICATE=/p' -e '/^hashit() {/,/^}/p' \
+    "$SCRIPT_DIR/../scripts/sync/sync_encrypted.sh")"
+PRIVATE="$T/env/var/private"
+mkdir -p "$PRIVATE"
+echo "token=a" > "$PRIVATE/one"
+echo "key=b" > "$PRIVATE/two"
+hashit "$PRIVATE" "$T/env/var/local_hashes"   # an exact backup of this tree
+touch -d "5 days ago" "$T/env/var/local_hashes"
+BEFORE=$(sent)
+run
+assert_exit_code 0 "$RC" "S9: an old backup of an unchanged tree is healthy"
+assert_contains "$OUT" "have not changed since the last backup" "S9: says why it is healthy"
+assert_contains "$OUT" "5 days" "S9: age in days reported"
+assert_equals "$BEFORE" "$(sent)" "S9: no alert"
+
+echo "hidden" > "$PRIVATE/.notes"
+echo "debris" > "$PRIVATE/one~"
+echo "backup" > "$PRIVATE/two.bak-20261117"
+run
+assert_exit_code 0 "$RC" "S10: hidden files and editor debris are not changes"
+
+echo "token=changed" > "$PRIVATE/one"
+touch -d "25 hours ago" "$T/ping"
+BEFORE=$(sent)
+run
+assert_exit_code 1 "$RC" "S11: a changed tree with an old backup is stale"
+assert_contains "$OUT" "STALE" "S11: stale message"
+assert_equals "$((BEFORE + 1))" "$(sent)" "S11: one alert"
 
 # --- S8: the unit files ---------------------------------------------------------------------
 timer_file="$SCRIPT_DIR/../config/systemd-user/secrets-health.timer"

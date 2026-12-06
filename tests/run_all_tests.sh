@@ -15,7 +15,7 @@ BOLD='\033[1m'
 NC='\033[0m'
 
 # Valid suite names (single source of truth for the argument parser)
-SUITE_PATTERN="setup|env_loading|full_setup|idempotency|smoke|sync_dotfiles|tmux_config|zerotier|oref_alert_monitor|p0_fixes|p1_fixes|p2_followups|security_fixes|runner_wiring|dead_scripts_removed|monitor_switch|monitor_switch_restore|sync_encrypted_units|bisync_run|storagebox_status|merkle_snap|resync_loop|mount_check|recover_script|install_binaries|setup_bootstrap|sync_env_flow|sync_dotfiles_conflicts|shell_libs|setup_steps|update_infrastructure|security_tools|secrets_off_argv|whatsapp_backup|small_tools|secrets_health|recover_hdd_rebuild|sync_encrypted_prompts|storagebox_mount_health|sysboard|docker|all"
+SUITE_PATTERN="setup|env_loading|full_setup|idempotency|smoke|sync_dotfiles|tmux_config|zerotier|oref_alert_monitor|p0_fixes|p1_fixes|p2_followups|security_fixes|runner_wiring|dead_scripts_removed|monitor_switch|monitor_switch_restore|sync_encrypted_units|bisync_run|storagebox_status|merkle_snap|resync_loop|mount_check|recover_script|install_binaries|setup_bootstrap|sync_env_flow|sync_dotfiles_conflicts|shell_libs|setup_steps|update_infrastructure|security_tools|secrets_off_argv|whatsapp_backup|small_tools|secrets_health|recover_hdd_rebuild|sync_encrypted_prompts|storagebox_mount_health|sysboard|log_sentinel|captcha_solver|yad2_watch|fsrv|assi_sandbox|gpu_box|ops_scripts|docker|all"
 
 # Test tracking
 TOTAL_SUITES=0
@@ -80,6 +80,13 @@ echo "  recover_hdd_rebuild        Test the disk-rebuild script's refusals with 
 echo "  sync_encrypted_prompts   Test sync_encrypted.sh key prompts without a terminal (temp HOME)"
 echo "  storagebox_mount_health  Test StorageBox rclone FUSE mounts respond"
 echo "  sysboard               Test sysboard dashboard script"
+echo "  log_sentinel           Unit tests for log_sentinel.py (hermetic)"
+echo "  captcha_solver         Contract tests for captcha_solver.py"
+echo "  yad2_watch             Unit tests for yad2_ra_watch parse_listing"
+echo "  fsrv                   Integration tests for fleet file server"
+echo "  assi_sandbox           Structural tests for assi-sandbox units"
+echo "  gpu_box                bench_power_ab power-cap restore (fake GPU)"
+echo "  ops_scripts             Review fixes: escalation gate, maintenance window, installers, save order (fakes)"
 echo "  docker                  Docker container comprehensive tests (92 tests)"
 echo "  all                     Run all tests (default)"
     echo ""
@@ -240,6 +247,13 @@ run_recover_hdd_rebuild=0
 run_sync_encrypted_prompts=0
 run_storagebox_mount_health=0
 run_sysboard=0
+run_log_sentinel=0
+run_captcha_solver=0
+run_yad2_watch=0
+run_fsrv=0
+run_assi_sandbox=0
+run_gpu_box=0
+run_ops_scripts=0
 run_docker=0
 
 # Determine which suites to run
@@ -286,6 +300,13 @@ for test in "${SPECIFIC_TESTS[@]}"; do
             run_sync_encrypted_prompts=1
             run_storagebox_mount_health=1
             run_sysboard=1
+            run_log_sentinel=1
+            run_captcha_solver=1
+            run_yad2_watch=1
+            run_fsrv=1
+            run_assi_sandbox=1
+            run_gpu_box=1
+            run_ops_scripts=1
             run_docker=1
             break
             ;;
@@ -329,6 +350,13 @@ for test in "${SPECIFIC_TESTS[@]}"; do
         sync_encrypted_prompts) run_sync_encrypted_prompts=1 ;;
         storagebox_mount_health) run_storagebox_mount_health=1 ;;
         sysboard)              run_sysboard=1 ;;
+        log_sentinel)          run_log_sentinel=1 ;;
+        captcha_solver)        run_captcha_solver=1 ;;
+        yad2_watch)            run_yad2_watch=1 ;;
+        fsrv)                  run_fsrv=1 ;;
+        assi_sandbox)          run_assi_sandbox=1 ;;
+        gpu_box)               run_gpu_box=1 ;;
+        ops_scripts)           run_ops_scripts=1 ;;
         docker)               run_docker=1 ;;
     esac
 done
@@ -543,6 +571,41 @@ fi
 if [[ $run_sysboard -eq 1 ]]; then
     suite_counter=$((suite_counter + 1))
     run_test_suite "Sysboard" "$SCRIPT_DIR/sysboard_test.sh" "$suite_counter"
+fi
+
+if [[ $run_log_sentinel -eq 1 ]]; then
+    suite_counter=$((suite_counter + 1))
+    run_test_suite "Log Sentinel" "$SCRIPT_DIR/log_sentinel_test.sh" "$suite_counter"
+fi
+
+if [[ $run_captcha_solver -eq 1 ]]; then
+    suite_counter=$((suite_counter + 1))
+    run_test_suite "Captcha Solver" "$SCRIPT_DIR/captcha_solver_test.sh" "$suite_counter"
+fi
+
+if [[ $run_yad2_watch -eq 1 ]]; then
+    suite_counter=$((suite_counter + 1))
+    run_test_suite "Yad2 Watch" "$SCRIPT_DIR/yad2_watch_test.sh" "$suite_counter"
+fi
+
+if [[ $run_fsrv -eq 1 ]]; then
+    suite_counter=$((suite_counter + 1))
+    run_test_suite "Fleet File Server" "$SCRIPT_DIR/fsrv_test.sh" "$suite_counter"
+fi
+
+if [[ $run_assi_sandbox -eq 1 ]]; then
+    suite_counter=$((suite_counter + 1))
+    run_test_suite "Assi Sandbox Units" "$SCRIPT_DIR/assi_sandbox_test.sh" "$suite_counter"
+fi
+
+if [[ $run_gpu_box -eq 1 ]]; then
+    suite_counter=$((suite_counter + 1))
+    run_test_suite "GPU Box Scripts" "$SCRIPT_DIR/gpu_box_test.sh" "$suite_counter"
+fi
+
+if [[ $run_ops_scripts -eq 1 ]]; then
+    suite_counter=$((suite_counter + 1))
+    run_test_suite "Ops Scripts" "$SCRIPT_DIR/ops_scripts_test.sh" "$suite_counter"
 fi
 
 if [[ $run_docker -eq 1 ]]; then

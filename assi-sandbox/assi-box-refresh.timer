@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily restart of assi-box (re-resolves the ro events.jsonl binds after wahermes log rotation)
+
+[Timer]
+OnCalendar=*-*-* 03:37:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,44 @@
+[Unit]
+Description=assi-box — Assi's sandboxed Hermes gateway (cron brain, uid 10002)
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# events.jsonl.1 placeholder: the ro bind needs the source file to exist even
+# before the daemon's first rotation.
+ExecStartPre=/bin/sh -c 'test -f /srv/assi/wahermes/events.jsonl || : > /srv/assi/wahermes/events.jsonl; test -f /srv/assi/wahermes/events.jsonl.1 || : > /srv/assi/wahermes/events.jsonl.1'
+ExecStartPre=-/usr/bin/docker rm -f assi-box
+ExecStart=/usr/bin/docker run -d --name assi-box \
+  --user 10002:991 \
+  --init \
+  --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,size=512m \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --restart unless-stopped \
+  --log-opt max-size=10m --log-opt max-file=3 \
+  -e HOME=/srv/assi/home \
+  -e HERMES_HOME=/srv/assi/hermes-home \
+  -e TZ=Asia/Jerusalem \
+  -w /srv/assi/wahermes \
+  -v /srv/assi/wahermes:/srv/assi/wahermes \
+  -v /srv/assi/wahermes/events.jsonl:/srv/assi/wahermes/events.jsonl:ro \
+  -v /srv/assi/wahermes/events.jsonl.1:/srv/assi/wahermes/events.jsonl.1:ro \
+  -v /srv/assi/email-agent:/srv/assi/email-agent \
+  -v /srv/assi/home:/srv/assi/home \
+  -v /srv/assi/gapi:/srv/assi/gapi:ro \
+  -v /srv/assi/himalaya:/srv/assi/himalaya:ro \
+  -v /srv/assi/google:/srv/assi/google:ro \
+  -v /srv/assi/zai_key:/srv/assi/zai_key:ro \
+  -v /srv/assi/hermes-home:/srv/assi/hermes-home \
+  -v /home/ubuntu/apps/watgbridge/gobot.sqlite.db:/srv/assi/home/apps/watgbridge/gobot.sqlite.db:ro \
+  -v /home/ubuntu/apps/watgbridge/wawebstore.db:/srv/assi/home/apps/watgbridge/wawebstore.db:ro \
+  -v /home/ubuntu/YasharTelegramUser/newsf.session:/srv/assi/home/YasharTelegramUser/newsf.session:ro \
+  -v /srv/assi/tgcreds/.env:/srv/assi/home/YasharTelegramUser/.env:ro \
+  assi-box:1.1
+ExecStop=/usr/bin/docker stop -t 60 assi-box
+
+[Install]
+WantedBy=multi-user.target

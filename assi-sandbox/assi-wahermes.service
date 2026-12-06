@@ -1,0 +1,31 @@
+[Unit]
+Description=assi-wahermes — Assi's WhatsApp daemon (wahermes) inside the sandbox container (uid 10001)
+After=docker.service network-online.target assi-box.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=-/usr/bin/docker rm -f assi-wahermes
+# chmod loop: keep the sqlite WAL/shm group-readable so the agent uid (10002,
+# group 991) can open wa-store.db read-only while the daemon holds it in WAL
+# mode; sqlite may recreate -shm with restrictive modes after a restart.
+ExecStart=/usr/bin/docker run -d --name assi-wahermes \
+  --user 10001:991 \
+  --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,size=256m \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --restart unless-stopped \
+  --log-opt max-size=10m --log-opt max-file=3 \
+  -e TZ=Asia/Jerusalem \
+  -e HOME=/tmp \
+  -w /home/ubuntu/apps/wahermes \
+  -v /srv/assi/wahermes:/home/ubuntu/apps/wahermes \
+  --entrypoint /bin/sh \
+  assi-box:1.1 \
+  -c 'while :; do chmod g+r /home/ubuntu/apps/wahermes/wa-store.db-shm /home/ubuntu/apps/wahermes/wa-store.db-wal /home/ubuntu/apps/wahermes/wa-store.db 2>/dev/null; sleep 30; done & exec /usr/local/bin/wahermes'
+ExecStop=/usr/bin/docker stop -t 60 assi-wahermes
+
+[Install]
+WantedBy=multi-user.target

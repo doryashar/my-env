@@ -324,6 +324,39 @@ cache ownership, corpse-mount blocking docker start). All documented in
 docs/troubleshooting-stuck-zsh-fuse.md so the next recovery is one command:
 scripts/tools/storagebox_mount_recreate.sh
 
+## Stealth hardening — webgl_spoof.py (2026-11-08)
+
+Brief: `tmp/glm_stealth_task.md`. Deliverable: hardened
+`scripts/tools/webgl_spoof.py` only (route-injection contract unchanged).
+
+- [x] 66. Item 1: Linux-consistent NVIDIA ANGLE/Vulkan vendor+renderer
+- [x] 67. Item 2: enumerateDevices mic+webcam+speaker spoof,
+       gUM NotFound→NotAllowed rewrite, permission-consistent reveal
+- [x] 68. Item 3: per-context seeded LSB-parity canvas noise
+       (toDataURL/toBlob/getImageData/readPixels)
+- [x] 69. Item 5: hook hardening (name/length/toString mask, prototype-
+       level replacement, no globals, fail-open sections)
+- [x] 70. Verify: py_compile, node shim, live localhost run under
+       xvfb+patchright
+
+### Review Notes (2026-11-08)
+
+- Verification (all fresh, exit 0): py_compile; ≤80-col awk check;
+  node --check on built JS; node shim test (TDD red-green — caught a
+  real bug: mask() leaked bare label instead of native toString
+  string); live patchright run against 127.0.0.1 via route injection,
+  24/24 assertions across two contexts (kinds list, blank
+  pre-permission fields, instanceof/toStringTag/toJSON, descriptor
+  shapes, gUM NotAllowedError story, canvas stability+idempotence+
+  cross-session hash difference, renderer consistency).
+- Gotcha: single-threaded http.server wedges on Chromium preconnect
+  sockets during route.fetch() — must use ThreadingHTTPServer for
+  localhost harnesses.
+- Repo suite doesn't cover webgl_spoof (grep-verified); dedicated
+  harness used instead. Battery left as-is per brief default.
+- Residuals documented in module docstring: about:blank/srcdoc/data:
+  iframe realms, CSP-no-inline pages, native WebGL ext lists.
+
 ## sysboard (2026-09-26)
 
 - [x] Task 1: script skeleton + CLI flag parsing
@@ -339,6 +372,95 @@ scripts/tools/storagebox_mount_recreate.sh
 - Plan: docs/superpowers/plans/2026-09-26-sysboard.md
 - Spec: docs/superpowers/specs/2026-09-26-sysboard-design.md
 
+## Pre-merge fixes from PR review (2026-12-06)
+
+Review found 3 critical + 1 cosmetic-but-certain issue. Plan (TDD):
+
+- [x] A. Move scripts/sentinel_unit_test.py -> tests/log_sentinel_test.py:
+      hermetic (fixture state, never touch live state), real failure
+      counter + exit 1, port T1-T8; bash wrapper; wire as `log_sentinel`
+      suite in tests/run_all_tests.sh (help, case, all, dispatch)
+- [x] B. log_sentinel: corrupt-state handling (review #1)
+      T9 quarantine: corrupt state file -> stderr warning + .corrupt backup
+      T10 fallback: state corrupt mid-tick -> _save_state keeps in-memory
+      queue + pending adds (fallback branch is dead code today)
+      Fix: load_state_raw() raising variant; load_state() quarantines;
+      _save_state reads via the raising variant
+- [x] C. captcha_solver solve_cmd: TimeoutExpired violates JSON contract
+      (review #3) -> test with timeout=1 template 'sleep 5' returns
+      {"ok": false, "error": timeout} JSON instead of raising; fix adds
+      try/except + timeout param (default 120 unchanged)
+- [x] D. log_sentinel check_docker: first-hang crit reports tmo=8
+      (review #5) -> report actual expired timeout from TimeoutExpired
+- [x] Verify: run log_sentinel + captcha suites, bash -n runner,
+      py_compile changed files
+
+### Review Notes (2026-12-06 pre-merge fixes)
+
+- TDD red-green for every fix: T9/T10 (quarantine + save fallback) failed
+  first, then passed; C2 (timeout contract) failed as TypeError/raise, then
+  passed; T11 (first-hang crit "timed out 8s" on a 25s timeout) failed, then
+  passed.
+- Fix B mechanics: load_state_raw() (raising) + load_state() quarantines
+  corrupt state to STATE_FILE.corrupt with a loud stderr line; _save_state
+  reads via the raising variant so its never-silently-drop fallback is live.
+- Fix C mechanics: solve_cmd gains timeout=120 param + TimeoutExpired ->
+  contract JSON (ok:false, raw "solver timed out after Ns").
+- Fix D mechanics: crit message uses TimeoutExpired.timeout (actual expired
+  value) instead of the already-reassigned fail-fast tmo.
+- Old scripts/sentinel_unit_test.py deleted (moved to tests/, made hermetic
+  + fail-able: fixture state file, failure counter, exit 1). Wired as
+  `log_sentinel` + `captcha_solver` suites in tests/run_all_tests.sh
+  (flags, case, all-list, dispatch, help).
+- Verified: bash tests/log_sentinel_test.sh (13 checks, exit 0);
+  bash tests/captcha_solver_test.sh (6 checks, exit 0); runner --only for
+  log_sentinel / captcha_solver / runner_wiring / dead_scripts_removed all
+  green; bash -n runner; py_compile all touched files.
+- Not done (below validation threshold, left as follow-ups): assi-box
+  audit-file root:root mv -> cat; hermes-db-maintenance systemd unit missing
+  from repo; yad2 price type guard; fsrv.py query parsing; bench_power_ab
+  trap EXIT restore.
+
+## Follow-up mitigations round 2 (2026-12-06, user-approved)
+
+- [x] E. fsrv.py: parse_qs for ?name=, 400 on empty/missing name, GET
+      strips query (?dl=1 must not 404), uploads via mkstemp+os.replace
+      (concurrent same-name POSTs no longer interleave). Test: real server
+      on ephemeral port, hermetic FSRV/UP override (tests/fsrv_test.py)
+- [x] F. bench_power_ab.sh: trap EXIT restores 450W; BENCH/MODEL/OUT
+      env-overridable for tests. Test: fake nvidia-smi/llama-bench on
+      PATH, SIGTERM mid-575W, assert last flip is 450 (tests/gpu_box_test.sh)
+- [x] G. assi-box-maintenance.service: audit trim mv -> cat "$F.tmp" > "$F"
+      (root-owned inode no longer replaces container-user file).
+      Test: structural assertions (tests/assi_sandbox_test.sh)
+- [x] H. yad2_ra_watch: extract parse_listing(m, section) (behavior-
+      identical) + price int coercion like rooms/sqm (string price must
+      not kill the report loop). Test: tests/yad2_watch_test.py
+- [x] I. captcha_solver openai: except tuple OSError + http.client.
+      IncompleteRead; non-string content -> ok:false contract;
+      _clean lstrip("json") -> removeprefix("json").
+      Tests: C3-C6 in tests/captcha_solver_test.py
+- [x] Verify: all suites green via runner, py_compile, bash -n
+
+### Review Notes (round 2, 2026-12-06)
+
+- TDD red-green per fix: E (fsrv) — baseline E1 exposed an EXTRA bug the
+  review missed: do_POST read to EOF, deadlocking ordinary HTTP clients
+  (they hold the connection open awaiting the response); now honors
+  Content-Length, keeps an EOF fallback for half-closing raw clients.
+  F (bench) — first F2 "pass" was vacuous (script unconditionally
+  re-assigned BENCH/MODEL/OUT, so the fake bench never ran and the kill
+  landed after completion); strict F0 precondition made the trap RED real.
+- H (yad2): patchright import moved INSIDE scrape() (lazy) — the module
+  must be importable without it for tests; identical runtime behavior on
+  the cron host. parse_listing extraction pinned by Y4 (legacy shape).
+- Contract decisions: fsrv explicit-empty ?name= -> 400 (client error),
+  unknown params -> default upload.bin (lenient, no mangling); yad2 float
+  price truncates to int like squareMeter (pinned Y2b).
+- Suites added to runner: yad2_watch, fsrv, assi_sandbox, gpu_box.
+- Verified: all 6 suites (log_sentinel, captcha_solver, yad2_watch, fsrv,
+  assi_sandbox, gpu_box) Failed: 0 via runner --only; py_compile +
+  bash -n clean.
 ## monitor-switch hotplug restore (2026-10-15)
 
 ## Status: DONE ✅

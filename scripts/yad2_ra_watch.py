@@ -149,7 +149,7 @@ async def scrape():
     p = await async_playwright().start()
     try:
         browser = await p.chromium.launch(
-            headless=False, timeout=20_000,
+            headless=False, timeout=45_000,
             args=["--enable-unsafe-swiftshader", "--yad2-ra-watch"])
         ctx = await browser.new_context(locale="he-IL", viewport={"width": 1400, "height": 1000})
         pg = await ctx.new_page()
@@ -235,7 +235,7 @@ async def fetch_snapshots(lids):
     p = await async_playwright().start()
     try:
         browser = await p.chromium.launch(
-            headless=False, timeout=20_000,
+            headless=False, timeout=45_000,
             args=["--enable-unsafe-swiftshader", "--yad2-ra-watch"])
         ctx = await browser.new_context(locale="he-IL", viewport={"width": 1400, "height": 1000})
         pg = await ctx.new_page()

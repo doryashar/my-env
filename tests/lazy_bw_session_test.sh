@@ -60,6 +60,7 @@ export BW_CLIENTSECRET=fakesecret
 EOF
 chmod 600 "$SBX/private/secrets"
 rm -f "$BW_CALLS_LOG"; : > "$BW_CALLS_LOG"
+umask 002
 bw_session
 check "T3 unlock resolves session" \
   "$([[ "${BW_SESSION:-}" == "FAKESESSION-from-unlock" ]] && echo 1)" \
@@ -71,6 +72,8 @@ check "T3 password never exported" \
 check "T3 session cached to .zprofile" \
   "$(grep -q 'FAKESESSION-from-unlock' "$SBX/.zprofile" && echo 1)" \
   "$(cat "$SBX/.zprofile")"
+check "T3 caller umask restored after persist" \
+  "$([[ $(umask) == "0002" ]] && echo 1)" "umask=$(umask)"
 
 # T3b no secrets file and non-tty: fails cleanly, no crash
 unset BW_SESSION

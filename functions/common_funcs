@@ -117,12 +117,18 @@ bw_session() {
   fi
   [[ -n "${BW_SESSION:-}" ]] || return 1
 
-  # persist for future shells (same cache file the old eager path used)
+  # persist for future shells (same cache file the old eager path used);
+  # subshell: umask 077 stays contained, unique tmp name avoids races
   local zf="$HOME/.zprofile"
-  umask 077
-  { [[ ! -f "$zf" ]] || grep -vE '^export BW_SESSION=' "$zf" > "$zf.tmp";
-    echo "export BW_SESSION=$BW_SESSION" >> "$zf.tmp"; } 2>/dev/null \
-    && mv -f "$zf.tmp" "$zf" && chmod 600 "$zf" 2>/dev/null
+  (
+    umask 077
+    local tmp
+    tmp=$(mktemp "${zf}.tmp.XXXXXX") || return 1
+    { [[ ! -f "$zf" ]] || grep -vE '^export BW_SESSION=' "$zf" > "$tmp";
+      echo "export BW_SESSION=$BW_SESSION" >> "$tmp"; } 2>/dev/null \
+      && mv -f "$tmp" "$zf" && chmod 600 "$zf" 2>/dev/null \
+      || rm -f "$tmp"
+  )
   return 0
 }
 

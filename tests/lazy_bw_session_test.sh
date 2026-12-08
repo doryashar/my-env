@@ -93,6 +93,28 @@ check "T4 bw_get_secret returns secret" \
 check "T4 consumer triggered a session resolve" \
   "$(grep -q 'unlock' "$BW_CALLS_LOG" && echo 1)" "$(cat "$BW_CALLS_LOG")"
 
+# T1 the full startup chain must not invoke bw at all
+ENV_HOME="$SBX"; rm -f "$BW_CALLS_LOG"; : > "$BW_CALLS_LOG"
+mkdir -p "$ENV_HOME/env/tmp/private" "$ENV_HOME/env/var/private" \
+  "$ENV_HOME/env/functions" "$ENV_HOME/env/config" "$ENV_HOME/env/scripts/sync"
+cp "$ENV_DIR/dotfiles/.env.zsh" "$ENV_HOME/.env.zsh" 2>/dev/null || true
+cp "$ENV_DIR/functions/"* "$ENV_HOME/env/functions/" 2>/dev/null || true
+cp "$ENV_DIR/scripts/sync/sync_env.sh" "$ENV_HOME/env/scripts/sync/" 2>/dev/null || true
+echo 'CHECK_INTERVAL_DAYS=99999' > "$ENV_HOME/env/config/repo.conf"
+# the live decrypted secrets still carry source-time bw lines until task 3;
+# T1 is the regression lock for that edit (skip gracefully if unreadable)
+if [[ -r "$(dirname "$ENV_DIR")/private/secrets" ]]; then
+  cp "$(dirname "$ENV_DIR")/private/secrets" "$SBX/private/secrets"
+else
+  echo "T1: live secrets unreadable - sandbox copy kept (check vacuous)" >&2
+fi
+# .env.zsh's secrets fallback path (the real box reaches the same file via
+# the ~/private symlink)
+cp "$SBX/private/secrets" "$ENV_HOME/env/var/private/secrets"
+zsh -c "export HOME='$ENV_HOME'; source $ENV_HOME/.env.zsh" >/dev/null 2>&1
+check "T1 rc chain spawns zero bw calls" \
+  "$([[ ! -s "$BW_CALLS_LOG" ]] && echo 1)" "$(cat "$BW_CALLS_LOG")"
+
 echo ""
 if [[ $FAILS -gt 0 ]]; then echo "$FAILS failure(s)"; exit 1; fi
 echo "All checks passed"

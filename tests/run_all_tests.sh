@@ -15,7 +15,7 @@ BOLD='\033[1m'
 NC='\033[0m'
 
 # Valid suite names (single source of truth for the argument parser)
-SUITE_PATTERN="setup|env_loading|full_setup|idempotency|smoke|sync_dotfiles|tmux_config|zerotier|oref_alert_monitor|p0_fixes|p1_fixes|p2_followups|security_fixes|runner_wiring|dead_scripts_removed|monitor_switch|monitor_switch_restore|sync_encrypted_units|bisync_run|storagebox_status|merkle_snap|resync_loop|mount_check|recover_script|install_binaries|setup_bootstrap|sync_env_flow|sync_dotfiles_conflicts|shell_libs|setup_steps|update_infrastructure|security_tools|secrets_off_argv|whatsapp_backup|small_tools|secrets_health|recover_hdd_rebuild|sync_encrypted_prompts|storagebox_mount_health|sysboard|log_sentinel|captcha_solver|yad2_watch|fsrv|assi_sandbox|gpu_box|ops_scripts|docker|all"
+SUITE_PATTERN="setup|env_loading|full_setup|idempotency|smoke|sync_dotfiles|tmux_config|zerotier|oref_alert_monitor|p0_fixes|p1_fixes|p2_followups|security_fixes|runner_wiring|dead_scripts_removed|monitor_switch|monitor_switch_restore|sync_encrypted_units|bisync_run|storagebox_status|merkle_snap|resync_loop|mount_check|recover_script|install_binaries|setup_bootstrap|sync_env_flow|sync_dotfiles_conflicts|shell_libs|setup_steps|update_infrastructure|security_tools|secrets_off_argv|whatsapp_backup|small_tools|secrets_health|recover_hdd_rebuild|sync_encrypted_prompts|storagebox_mount_health|sysboard|log_sentinel|captcha_solver|yad2_watch|fsrv|assi_sandbox|gpu_box|ops_scripts|lazy_bw_session|docker|all"
 
 # Test tracking
 TOTAL_SUITES=0
@@ -86,6 +86,7 @@ echo "  yad2_watch             Unit tests for yad2_ra_watch parse_listing"
 echo "  fsrv                   Integration tests for fleet file server"
 echo "  assi_sandbox           Structural tests for assi-sandbox units"
 echo "  gpu_box                bench_power_ab power-cap restore (fake GPU)"
+echo "  lazy_bw_session         bw stays out of shell startup"
 echo "  ops_scripts             Review fixes: escalation gate, maintenance window, installers, save order (fakes)"
 echo "  docker                  Docker container comprehensive tests (92 tests)"
 echo "  all                     Run all tests (default)"
@@ -253,6 +254,7 @@ run_yad2_watch=0
 run_fsrv=0
 run_assi_sandbox=0
 run_gpu_box=0
+run_lazy_bw_session=0
 run_ops_scripts=0
 run_docker=0
 
@@ -306,6 +308,7 @@ for test in "${SPECIFIC_TESTS[@]}"; do
             run_fsrv=1
             run_assi_sandbox=1
             run_gpu_box=1
+            run_lazy_bw_session=1
             run_ops_scripts=1
             run_docker=1
             break
@@ -356,6 +359,7 @@ for test in "${SPECIFIC_TESTS[@]}"; do
         fsrv)                  run_fsrv=1 ;;
         assi_sandbox)          run_assi_sandbox=1 ;;
         gpu_box)               run_gpu_box=1 ;;
+        lazy_bw_session)       run_lazy_bw_session=1 ;;
         ops_scripts)           run_ops_scripts=1 ;;
         docker)               run_docker=1 ;;
     esac
@@ -601,6 +605,11 @@ fi
 if [[ $run_gpu_box -eq 1 ]]; then
     suite_counter=$((suite_counter + 1))
     run_test_suite "GPU Box Scripts" "$SCRIPT_DIR/gpu_box_test.sh" "$suite_counter"
+fi
+
+if [[ $run_lazy_bw_session -eq 1 ]]; then
+    suite_counter=$((suite_counter + 1))
+    run_test_suite "Lazy BW Session" "$SCRIPT_DIR/lazy_bw_session_test.sh" "$suite_counter"
 fi
 
 if [[ $run_ops_scripts -eq 1 ]]; then

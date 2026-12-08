@@ -74,8 +74,9 @@ Sandboxed `HOME`; `bw` mocked with a call-counting stub.
 
 - Session token stays in `~/.zprofile` plaintext (0600) — pre-existing.
 - First vault-needing command after a stale session pays the unlock.
-- Stale cached session fails at consumer time; user re-runs (session
-  validation at startup would reintroduce the `bw` cost).
+- Stale cached session fails at consumer time; recovery is explicit:
+  `unset BW_SESSION; sed -i '\|^export BW_SESSION=|d' ~/.zprofile; bw_session`
+  (session validation at startup would reintroduce the `bw` cost).
 
 ## Expected outcome
 

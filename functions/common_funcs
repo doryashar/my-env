@@ -76,6 +76,57 @@ prompt_yn() {
 }
 
 #########################################################################
+# Resolve a usable BW_SESSION lazily — never called at shell startup.
+# Tiers: already set -> cached in ~/.zprofile -> real unlock. Credentials
+# are read from the secrets file at use time and are never exported.
+#
+bw_session() {
+  [[ -n "${BW_SESSION:-}" ]] && return 0
+
+  # fast path: cached session from the login-shell cache (0600)
+  if [[ -r "$HOME/.zprofile" ]]; then
+    local cached
+    cached=$(grep -E '^export BW_SESSION=[A-Za-z0-9+/=_-]+$' \
+      "$HOME/.zprofile" 2>/dev/null | cut -d= -f2- | tail -n 1)
+    if [[ -n "$cached" ]]; then
+      export BW_SESSION="$cached"
+      return 0
+    fi
+  fi
+
+  command -v bw >/dev/null 2>&1 || return 1
+
+  # slow path: credentials from the secrets file, one-shot only
+  local secrets="${SECRETS_FILE:-$HOME/private/secrets}"
+  [[ -r "$secrets" ]] || return 1
+  local pw
+  pw=$(grep -E '^export BW_PASSWORD=' "$secrets" | cut -d= -f2- | tail -n 1)
+  [[ -n "$pw" ]] || return 1
+
+  export BW_SESSION=$(bw unlock --pwfile <(printf %s "$pw") --raw 2>/dev/null)
+
+  # vault logged out entirely? one apikey login, then unlock again
+  if [[ -z "${BW_SESSION:-}" ]]; then
+    local cid csec
+    cid=$(grep -E '^export BW_CLIENTID=' "$secrets" | cut -d= -f2- | tail -n 1)
+    csec=$(grep -E '^export BW_CLIENTSECRET=' "$secrets" | cut -d= -f2- | tail -n 1)
+    [[ -n "$cid" && -n "$csec" ]] || return 1
+    BW_CLIENTID="$cid" BW_CLIENTSECRET="$csec" \
+      bw login --apikey --raw >/dev/null 2>&1 || return 1
+    export BW_SESSION=$(bw unlock --pwfile <(printf %s "$pw") --raw 2>/dev/null)
+  fi
+  [[ -n "${BW_SESSION:-}" ]] || return 1
+
+  # persist for future shells (same cache file the old eager path used)
+  local zf="$HOME/.zprofile"
+  umask 077
+  { [[ ! -f "$zf" ]] || grep -vE '^export BW_SESSION=' "$zf" > "$zf.tmp";
+    echo "export BW_SESSION=$BW_SESSION" >> "$zf.tmp"; } 2>/dev/null \
+    && mv -f "$zf.tmp" "$zf" && chmod 600 "$zf" 2>/dev/null
+  return 0
+}
+
+#########################################################################
 # Fetch a secret from the Bitwarden vault by item name.
 # Handles both legacy type-1 password items and type-2 secure notes
 # (as created by add_secret in bw_funcs); `bw get password` alone
@@ -87,6 +138,7 @@ prompt_yn() {
 # Outputs:
 #   Secret value (empty on failure)
 bw_get_secret() {
+    bw_session || return 1
     bw get item "$1" 2>/dev/null | jq -r 'if .type == 2 then .notes else .login.password end'
 }
 

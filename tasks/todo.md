@@ -483,3 +483,23 @@ covers replug EDID delay. Note: during RED the unmodified script ran the
 REAL helper (no override yet) — the two toggle tests cancelled out and the
 live layout was verified intact afterward; lesson: stub the helper path
 BEFORE first run of a new suite.
+
+## Instant zsh startup (2026-12-08)
+
+- [x] Measure: xtrace-timestamped profile — 39.2s of 39.2s traced startup
+      was Bitwarden CLI called at source time by ~/private/secrets
+      (bw status 13.9s + bw unlock 25.1s); z4h/env.zsh/etc ~0.2s
+- [x] bw_session() lazy resolver in functions/common_funcs
+      (set -> .zprofile cache -> on-demand unlock, creds read from the
+      secrets file at use time, never exported; umask contained in a
+      subshell; unique tmp name)
+- [x] bw_get_secret() resolves a session on demand
+- [x] Secrets file: deleted BW_STATUS= + the two eager-unlock constructs
+      (backup /tmp/opencode/secrets.bak.1796725542)
+- [x] tests/lazy_bw_session_test.sh (11 checks) wired as lazy_bw_session
+      suite; T1 proves the rc chain spawns zero bw calls
+- [x] Verified: startup 0.5-1.7s (was 38-64s); suite green in runner
+- Spec: docs/superpowers/specs/2026-12-06-instant-zsh-startup-design.md
+- Plan: docs/superpowers/plans/2026-12-06-instant-zsh-startup.md
+- USER TODO: run envsync to persist the secrets edit into the encrypted
+  clone (else the next decrypt resurrects the bw lines)

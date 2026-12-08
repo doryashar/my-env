@@ -98,6 +98,7 @@ ENV_HOME="$SBX"; rm -f "$BW_CALLS_LOG"; : > "$BW_CALLS_LOG"
 mkdir -p "$ENV_HOME/env/tmp/private" "$ENV_HOME/env/var/private" \
   "$ENV_HOME/env/functions" "$ENV_HOME/env/config" "$ENV_HOME/env/scripts/sync"
 cp "$ENV_DIR/dotfiles/.env.zsh" "$ENV_HOME/.env.zsh" 2>/dev/null || true
+  [[ -s "$ENV_HOME/.env.zsh" ]] || { echo "T1: sandbox .env.zsh missing" >&2; }
 cp "$ENV_DIR/functions/"* "$ENV_HOME/env/functions/" 2>/dev/null || true
 cp "$ENV_DIR/scripts/sync/sync_env.sh" "$ENV_HOME/env/scripts/sync/" 2>/dev/null || true
 echo 'CHECK_INTERVAL_DAYS=99999' > "$ENV_HOME/env/config/repo.conf"

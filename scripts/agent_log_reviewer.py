@@ -26,7 +26,7 @@ import json, os, re, shlex, shutil, subprocess, sys, time
 
 DEF_STATE = os.path.expanduser("~/.hermes/cron/log-sentinel-state.json")
 SCRATCH = "/home/ubuntu/.hermes/cache/scratch"
-MODEL = "zai-coding-plan/glm-5.4"
+MODEL = "llamaswap/qwen4"  # was zai-coding-plan/glm-5.4 (2026-12-18: z.ai balance empty; qwen4 = gpu-box llama-swap, same OpenAI-compat path via opencode's llamaswap provider)
 OC_BIN = shutil.which("opencode") or os.path.expanduser(
     "~/.npm-global/bin/opencode")
 QUEUE_KEY = "agent_review_queue"

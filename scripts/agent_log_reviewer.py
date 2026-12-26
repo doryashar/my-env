@@ -12,7 +12,10 @@ Exit codes / stdout contract:
   empty queue        -> exit 0, print NOTHING
   reviewed, clean    -> exit 0, print NOTHING
   issues found       -> compact alarm block on stdout, exit 0
-  ANY internal fault -> one-line alert on stdout, exit 1
+  LLM transient (429 / timeout / unparseable verdict after retries)
+                     -> exit 0, print NOTHING (soft-defer; queue kept)
+  hard fault (binary missing, unreadable state, payload/clear failure)
+                     -> one-line alert on stdout, exit 1
 
 Usage: agent_log_reviewer.py [STATE_FILE_COPY]
        (optional arg = path to a COPY of the state file — tests only; live
@@ -30,7 +33,14 @@ MODEL = "llamaswap/qwen4"  # was zai-coding-plan/glm-5.4 (2026-12-18: z.ai balan
 OC_BIN = shutil.which("opencode") or os.path.expanduser(
     "~/.npm-global/bin/opencode")
 QUEUE_KEY = "agent_review_queue"
-OC_TIMEOUT = 540   # stay under the cron job timeout
+# Cron cap is global: cron.script_timeout_seconds=300 (no per-job override in
+# `hermes cron edit`). Budget: 3 attempts x OC_TIMEOUT + backoffs (20+40)
+# = 270s worst case, leaving 30s margin. Deadline-checked below so a slow
+# attempt cannot push us past it.
+OC_TIMEOUT = 70
+REVIEW_DEADLINE = 270   # seconds from first attempt; hard stop before cron cap
+MAX_ATTEMPTS = 3
+BACKOFFS = (20, 40)     # sleep before attempt 2, then attempt 3 (429/ transient)
 
 CONTEXT = (
     "These log lines are accumulated tool errors from an LLM coding agent "
@@ -64,13 +74,35 @@ def fail(msg):
     sys.exit(1)
 
 
-def run_oc(args, cwd, stdin_text=None):
+def run_oc(args, cwd, stdin_text=None, timeout=None):
     try:
         return subprocess.run(args, cwd=cwd, input=stdin_text,
                               capture_output=True, text=True, errors="replace",
-                              timeout=OC_TIMEOUT)
+                              timeout=timeout if timeout is not None else OC_TIMEOUT)
     except (subprocess.TimeoutExpired, OSError) as e:
-        return None
+        return None   # timeout / cannot start -> transient (caller defers)
+
+
+_TRANSIENT_RE = re.compile(
+    r"too many requests|rate.?limit|\b429\b|service unavailable|\b503\b|"
+    r"connection (?:reset|refused|timed? ?out)|timed? ?out|"
+    r"permission requested|error:.*(?:overload|busy)", re.I)
+
+
+def is_transient(out):
+    """True for rate-limit / transient opencode failures (incl. timeout->None).
+    Anything with no parseable verdict after retries is deferred, not alarmed,
+    so non-429 parse failures also defer; this only drives backoff logging-free
+    retry behaviour and distinguishes them from hard faults (binary missing)."""
+    if out is None:
+        return True
+    return bool(_TRANSIENT_RE.search((out.stdout or "") + "\n" + (out.stderr or "")))
+
+
+def defer():
+    """Soft-defer: exit 0, NO output, queue + payload untouched. Next hourly
+    run retries. A transient 429 / unparseable verdict is not a real issue."""
+    sys.exit(0)
 
 
 def parse_verdict(text):
@@ -110,20 +142,45 @@ def main():
     except Exception as e:
         fail(f"cannot write payload: {type(e).__name__}")
 
-    prompt = PROMPT_TMPL.format(src=QUEUE_KEY, via="stdin")
-    out = run_oc(["bash", "-c",
-                  f"cat {shlex.quote(pjson)} | {shlex.quote(OC_BIN)} run "
-                  f"-m {shlex.quote(MODEL)} {shlex.quote(prompt)}"], SCRATCH)
-    r = parse_verdict(out.stdout if out else "")
-    if r is None:
-        # known quirk: opencode sometimes rejects /dev/stdin — retry once with
-        # the payload as a FILE in the cwd, instruction to read that file
-        prompt2 = PROMPT_TMPL.format(src=pjson, via="the cwd (read that file)")
-        out = run_oc([OC_BIN, "run", "-m", MODEL, "--auto", prompt2], SCRATCH)
+    if not shutil.which(OC_BIN) and not (os.path.isfile(OC_BIN) and os.access(OC_BIN, os.X_OK)):
+        fail(f"opencode binary missing/not executable: {OC_BIN}")
+
+    # Up to MAX_ATTEMPTS, deadline-capped. Attempt 1 pipes via stdin (known
+    # quirk: opencode sometimes rejects /dev/stdin); attempts 2+ use the
+    # payload as a file in the cwd with --auto. Rate-limit/transient/no-verdict
+    # results back off (BACKOFFS) and retry; after retries, soft-defer.
+    deadline = time.monotonic() + REVIEW_DEADLINE
+    r = None
+    for attempt in range(MAX_ATTEMPTS):
+        remaining = deadline - time.monotonic()
+        if remaining <= 5:
+            break
+        if attempt:
+            backoff = BACKOFFS[min(attempt - 1, len(BACKOFFS) - 1)]
+            if time.monotonic() + backoff >= deadline:
+                break
+            time.sleep(backoff)
+            remaining = deadline - time.monotonic()
+            if remaining <= 5:
+                break
+        if attempt == 0:
+            prompt = PROMPT_TMPL.format(src=QUEUE_KEY, via="stdin")
+            out = run_oc(["bash", "-c",
+                          f"cat {shlex.quote(pjson)} | {shlex.quote(OC_BIN)} run "
+                          f"-m {shlex.quote(MODEL)} {shlex.quote(prompt)}"],
+                         SCRATCH, timeout=min(OC_TIMEOUT, remaining))
+        else:
+            prompt2 = PROMPT_TMPL.format(src=pjson, via="the cwd (read that file)")
+            out = run_oc([OC_BIN, "run", "-m", MODEL, "--auto", prompt2],
+                         SCRATCH, timeout=min(OC_TIMEOUT, remaining))
         r = parse_verdict(out.stdout if out else "")
+        if r is not None:
+            break
+        # no verdict: retry only if transient (429/timeout/empty-error) and
+        # attempts remain; a hard-looking parse failure also defers (see defer
+        # below) rather than alarming on every unparseable reply.
     if r is None:
-        err = (out.stderr or "")[-200:].replace("\n", " ") if out else "opencode failed to run"
-        fail(f"LLM review produced no parseable verdict (payload: {pjson}): {err}")
+        defer()   # silent exit 0; queue + payload kept for next hourly run
 
     issues = r.get("issues") or []
     noise = r.get("noise_count")

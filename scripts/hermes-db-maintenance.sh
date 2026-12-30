@@ -66,7 +66,7 @@ python3 hermes sessions optimize-storage >> "$LOG" 2>&1 || abort "optimize-stora
 log "optimize-storage exit=0"
 
 log "prune sessions older than 90d (ended-only)"
-python3 hermes sessions prune --older-than-days 90 --yes >> "$LOG" 2>&1
+python3 hermes sessions prune --older-than 90 --yes >> "$LOG" 2>&1
 rc=$?
 log "prune exit=$rc"
 if [ "$rc" -ne 0 ]; then

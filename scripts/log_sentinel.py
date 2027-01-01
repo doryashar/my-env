@@ -35,7 +35,8 @@ UNIT_IGNORE_RE = re.compile(
     r"session \d+ opened|pam_unix"
     r"|Invalid user|Connection closed|Did not receive identification|Unable to negotiate"
     r"|Disconnected from|Received disconnect"
-    r"|maximum authentication attempts exceeded", re.I)   # ssh scanner noise
+    r"|maximum authentication attempts exceeded"
+    r"|kex_exchange_identification", re.I)   # ssh scanner noise
 
 # Per-container minor-noise suppression (Dor-approved noise decisions).
 # Applied ONLY to classify()==minor results — CRIT always wins first (a sloppy
@@ -44,8 +45,12 @@ SCOPED_MINOR_IGNORE = {
     "ailaw-review-pg": re.compile(       # GLM review-pipeline test DB (2026-12-04)
         r"relation \"core_[a-z_]+\" does not exist"          # queried pre-migration
         r"|current transaction is aborted"                    # cascade of the above
-        r"|database \"(test_)?gate\" already exists"           # pipeline create/drop cycle
+        r"|database \"(?:test_)?gate(?:_batch)?\" already exists"  # pipeline create/drop cycle
+        r"|duplicate key.*uq_idempotency_user_key"       # idempotency race in test DB
         r"|storage\.ensure_bucket_failed", re.I),  # via storage.ensure_bucket_failed (dotted)
+    "pr1078-test-pg": re.compile(            # PR test DB: same pre-migration noise
+        r"relation \"core_[a-z_]+\" does not exist"
+        r"|current transaction is aborted", re.I),
 }
 
 # review-pg statement-echo drop (2026-12-05): postgres (log_min_error_statement=error)
@@ -58,8 +63,14 @@ SCOPED_MINOR_IGNORE = {
 REVIEW_PG_STMT_ECHO_RE = re.compile(r'STATEMENT:\s+INSERT INTO "core_system_log_systemlog"')
 
 
+# Test-DB containers whose pre-migration statement echoes carry the literal
+# "traceback" column name (see above). pr1078-test-pg emits byte-identical
+# lines to ailaw-review-pg; any other container still crits on the same text.
+STMT_ECHO_CONTAINERS = {"ailaw-review-pg", "pr1078-test-pg"}
+
+
 def is_review_pg_stmt_echo(name, line):
-    return name == "ailaw-review-pg" and bool(REVIEW_PG_STMT_ECHO_RE.search(line))
+    return name in STMT_ECHO_CONTAINERS and bool(REVIEW_PG_STMT_ECHO_RE.search(line))
 
 # --- staging nightly-window fixture noise (2026-12-06 digest review) ---
 # The nightly AiLaw test suite runs ~00:55-01:30 UTC against
@@ -126,7 +137,7 @@ def is_staging_nightly_noise(name, line, ts=None):
 # 2026-12-05 precedent — staging's in-window fixture noise is handled by
 # the window rule above, and outside the window staging keeps full normal
 # behavior.
-PG_STMT_FOLD_CONTAINERS = {"ailaw-review-pg", "ailaw-staging-postgres-1"}
+PG_STMT_FOLD_CONTAINERS = {"ailaw-review-pg", "ailaw-staging-postgres-1", "pr1078-test-pg"}
 PG_NEW_ENTRY_RE = re.compile(r"^\d{4}-\d{2}-\d{2} [\d:.]+")   # next log entry's prefix
 PG_DETAIL_LINE_RE = re.compile(r"\b(DETAIL|HINT|CONTEXT|QUERY):\s")
 STMT_FOLD_BACK_CAP = 20    # DETAIL/HINT/CONTEXT block of a single error event
